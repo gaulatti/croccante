@@ -173,6 +173,32 @@ jobs:
             mkdir -p /opt/croccante/fillers /opt/croccante/as-aired || fail "mkdir /opt/croccante/fillers /opt/croccante/as-aired"
             docker network inspect broadcast-control >/dev/null 2>&1 || docker network create broadcast-control >/dev/null || fail "docker network create broadcast-control"
 
+            # croccante#39: never replace a container that is carrying picture.
+            # The running container answers on its private control API. An image
+            # older than 59cb20e has no on-air route (404) and is let through once.
+            step "checking whether the running relay is on air"
+            if docker inspect croccante >/dev/null 2>&1; then
+              ON_AIR=$(docker exec croccante python3 -c "
+            import json, os, urllib.error, urllib.parse, urllib.request
+            token = open(\"/run/secrets/croccante-control-token\").read().strip()
+            url = \"http://127.0.0.1:8081/v1/programs/\" + urllib.parse.quote(os.environ[\"PROGRAM_ID\"], safe=\"\") + \"/on-air\"
+            request = urllib.request.Request(url, headers={\"Authorization\": \"Bearer \" + token})
+            try:
+                state = json.load(urllib.request.urlopen(request, timeout=5))
+                print(\"safe\" if state[\"safeToReplace\"] else \"on-air:\" + str(state[\"mode\"]))
+            except urllib.error.HTTPError as error:
+                print(\"no-endpoint\" if error.code == 404 else \"error:\" + str(error.code))
+            " 2>/dev/null || echo "error:exec")
+              case "$ON_AIR" in
+                safe) echo "relay is not on air" ;;
+                no-endpoint) echo "::warning::running image predates the on-air route; replacing it once" ;;
+                on-air:*) fail "deferred: the relay is on air (${ON_AIR#on-air:}); re-run after the broadcast" ;;
+                *) fail "could not read the on-air status ($ON_AIR); refusing to replace the container" ;;
+              esac
+            else
+              echo "no croccante container is running"
+            fi
+
             # ── The only window in which the stream is actually down ─────────
             step "swapping the container: stopping the running one"
             START=$(date +%s%3N)
