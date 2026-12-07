@@ -167,6 +167,7 @@ Alana supplies the mounted bearer token and the exact configured program ID.
 | Method and path | Purpose |
 |-----------------|---------|
 | `GET /v1/programs/{programId}/session` | Authoritative requested/actual state, session timestamps, publisher presence, mode, destination health, and last command result. |
+| `GET /v1/programs/{programId}/on-air` | Read-only deploy gate (croccante#39): `onAir`, `safeToReplace`, `mode`. Safe only in `idle` or `waiting-for-publisher`; `live`, `filler`, `stopping` and `failed` mean an output may still carry picture, so a deploy must defer. |
 | `POST /v1/programs/{programId}/session/start` | Open or idempotently retain the session. |
 | `POST /v1/programs/{programId}/session/stop` | End all public destination sessions and return to idle. |
 | `PUT /v1/programs/{programId}/destinations/{version}` | While stopped, idempotently resolve and validate an exact destination selection without retaining the resolved URLs. |

@@ -341,6 +341,24 @@ class StateMachineTest(ControlServerCase):
         state = self.observe("started", "waiting")
         self.assertEqual((state["mode"], state["actualState"]), ("waiting-for-publisher", "started"))
 
+    def test_on_air_answers_whether_a_deploy_may_replace_the_container(self) -> None:
+        cases = (
+            ("stopped", (), {}, False, "idle"),
+            ("stopped", ("relaying",), {}, True, "stopping"),
+            ("started", ("waiting",), {}, False, "waiting-for-publisher"),
+            ("started", ("relaying",), {"connected": True}, True, "live"),
+            ("started", ("filler",), {"seen": True}, True, "filler"),
+            ("started", (), {}, True, "failed"),
+        )
+        for requested, modes, flags, on_air, mode in cases:
+            with self.subTest(requested=requested, modes=modes, flags=flags):
+                for name in ("publisher", "publisher.seen"):
+                    (self.state / "hooks" / name).unlink(missing_ok=True)
+                self.write_state("dest.count", "0")
+                self.observe(requested, *modes, **flags)
+                state = self.cs.on_air_state()
+                self.assertEqual((state["onAir"], state["safeToReplace"], state["mode"]), (on_air, not on_air, mode))
+
     def test_public_state_reports_filler_preparation_and_configuration(self) -> None:
         self.prepare_version("v1")
         self.write_state("control/active-filler.version", "v1")
@@ -379,6 +397,17 @@ class AuthenticationAndRoutingTest(ControlServerCase):
         self.assertEqual(self.call("GET", f"/v1/programs/{PROGRAM}/unknown")[0], 404)
         self.assertEqual(self.call("PUT", f"/v1/programs/{PROGRAM}/session")[0], 404)
         self.assertEqual(self.call("POST", self.session_url("/other"))[0], 404)
+
+    def test_on_air_status_is_private_scoped_and_never_cached(self) -> None:
+        path = f"/v1/programs/{PROGRAM}/on-air"
+        for supplied in (None, "wrong-token"):
+            self.assertEqual(self.call("GET", path, token=supplied)[0], 401)
+        self.assertEqual(self.call("GET", "/v1/programs/someone-else/on-air")[0], 404)
+        status, payload, response = self.call("GET", path)
+        self.assertEqual(status, 200)
+        self.assertEqual(response.getheader("Cache-Control"), "no-store")
+        self.assertEqual(payload["programId"], PROGRAM)
+        self.assertEqual((payload["onAir"], payload["safeToReplace"], payload["mode"]), (False, True, "idle"))
 
     def test_session_snapshot_is_served_and_never_cached(self) -> None:
         status, payload, response = self.call("GET", self.session_url())

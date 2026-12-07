@@ -38,6 +38,7 @@ CONTROL_BIND = os.environ.get("CONTROL_BIND", "0.0.0.0")
 CONTROL_PORT = int(os.environ.get("CONTROL_PORT", "8081"))
 PROGRAM_PATH = f"/v1/programs/{quote(PROGRAM_ID, safe='')}/session"
 FILLER_PATH = f"/v1/programs/{quote(PROGRAM_ID, safe='')}/fillers/"
+ON_AIR_PATH = f"/v1/programs/{quote(PROGRAM_ID, safe='')}/on-air"
 DESTINATION_PATH = f"/v1/programs/{quote(PROGRAM_ID, safe='')}/destinations/"
 FILLER_STORE = FillerStore(
     Path(os.environ.get("FILLER_STORE_DIR", "/var/lib/croccante/fillers")), PROGRAM_ID,
@@ -114,6 +115,28 @@ def destination_state() -> list[dict[str, object]]:
             }
         )
     return destinations
+
+
+# Modes in which at least one destination may be carrying picture: a deploy that
+# stops the container now would cut the broadcast. "stopping" and "failed" count
+# because an output may still be running; only an idle or publisher-less relay
+# is safe to replace.
+SAFE_TO_REPLACE_MODES = frozenset({"idle", "waiting-for-publisher"})
+
+
+def on_air_state() -> dict[str, object]:
+    """Read-only answer to "may a deploy replace this container now?" (croccante#39)."""
+    state = current_state()
+    mode = str(state["mode"])
+    safe = mode in SAFE_TO_REPLACE_MODES
+    return {
+        "programId": PROGRAM_ID,
+        "onAir": not safe,
+        "safeToReplace": safe,
+        "mode": mode,
+        "requestedState": state["requestedState"],
+        "actualState": state["actualState"],
+    }
 
 
 def load_last_command() -> dict[str, object] | None:
@@ -467,9 +490,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_metrics()
             return
-        route = "filler" if path.startswith(FILLER_PATH) else "session" if path == PROGRAM_PATH else "unknown"
+        route = (
+            "filler" if path.startswith(FILLER_PATH)
+            else "session" if path == PROGRAM_PATH
+            else "on-air" if path == ON_AIR_PATH
+            else "unknown"
+        )
         self.begin_metric(route)
         if not self.authorize_and_scope():
+            return
+        if path == ON_AIR_PATH:
+            self.send_json(200, on_air_state())
             return
         if path.startswith(FILLER_PATH):
             version = unquote(path[len(FILLER_PATH):])
