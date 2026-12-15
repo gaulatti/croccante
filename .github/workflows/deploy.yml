@@ -32,6 +32,10 @@ env:
   REGISTRY: ghcr.io
   IMAGE:    ghcr.io/${{ github.repository }}
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   # ── 1. Verify the relay actually works before shipping it ─────────────────
   # Promotion gate: runtime checks that left CI (owner order 2026-12-14).
