@@ -26,9 +26,6 @@ on:
       - 'destination_url_shim.c'
       - 'filler_store.py'
       - 'relay_metrics.py'
-  # Run the smoke harness on PRs too. Build and deploy stay off — see the
-  # guards on those jobs.
-  pull_request:
   workflow_dispatch:
 
 env:
@@ -37,8 +34,9 @@ env:
 
 jobs:
   # ── 1. Verify the relay actually works before shipping it ─────────────────
-  smoke:
-    name: Smoke test
+  # Promotion gate: runtime checks that left CI (owner order 2026-12-14).
+  promotion:
+    name: Promotion (relay smoke)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -55,7 +53,7 @@ jobs:
   # ── 2. Build & push image to GHCR ─────────────────────────────────────────
   build:
     name: Build & push
-    needs: smoke
+    needs: promotion
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:

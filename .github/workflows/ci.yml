@@ -113,7 +113,7 @@ jobs:
     name: >-
       ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
           (github.event_name == 'workflow_dispatch' && inputs.pull_request == '' && !inputs.check_author)) && 'verify' || 'metadata-only' }}
-    needs: [unit, runtime, resolve-clouseau]
+    needs: [unit, resolve-clouseau]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -127,8 +127,8 @@ jobs:
           (github.event_name == 'workflow_dispatch' && inputs.pull_request == '' && !inputs.check_author))
         env:
           UNIT_RESULT: ${{ needs.unit.result }}
-          RUNTIME_RESULT: ${{ needs.runtime.result }}
-        run: test "$UNIT_RESULT" = success && test "$RUNTIME_RESULT" = success
+        # Relay runtime smoke moved to the deploy promotion job (CI is quick checks only).
+        run: test "$UNIT_RESULT" = success
       # The application is checked out beside the engine so the coverage
       # inventory measures only Croccante's own Python sources.
       - uses: actions/checkout@v4
@@ -163,24 +163,6 @@ jobs:
         env:
           WORKFLOW_TESTS_PASSED: ${{ needs.unit.outputs.workflow_tests_passed }}
         run: test "$WORKFLOW_TESTS_PASSED" = true
-
-  runtime:
-    if: *verify-code
-    timeout-minutes: 25
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Ensure local media test tools
-        run: |
-          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends ffmpeg
-          fi
-      - name: Run the real relay smoke harness
-        run: ./test/smoke.sh
 
   assess-intent:
     if: &review-event >-
