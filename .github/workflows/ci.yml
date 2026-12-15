@@ -127,7 +127,7 @@ jobs:
           (github.event_name == 'workflow_dispatch' && inputs.pull_request == '' && !inputs.check_author))
         env:
           UNIT_RESULT: ${{ needs.unit.result }}
-        # Relay runtime smoke moved to the deploy promotion job (CI is quick checks only).
+        # Relay runtime smoke (test/smoke.sh) is kept but not invoked (owner 2026-12-15: "I SAID DONT RUN THEM!").
         run: test "$UNIT_RESULT" = success
       # The application is checked out beside the engine so the coverage
       # inventory measures only Croccante's own Python sources.
