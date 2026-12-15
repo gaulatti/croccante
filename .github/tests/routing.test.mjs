@@ -50,14 +50,15 @@ for (const [label, c, verify, assess] of [
   });
 }
 
-test('CI verification requires only the quick unit job and fails closed; the relay smoke is deploy promotion', () => {
+test('CI verification requires only the quick unit job and fails closed; the relay smoke is not invoked', () => {
   assert.equal(workflow.jobs.unit.needs, 'resolve-clouseau');
-  // The relay runtime smoke is not CI: it runs as the deploy workflow's
-  // promotion job and gates the production build.
+  // The relay runtime smoke is kept in the repository but no workflow invokes
+  // it (owner ruling). Deploy builds and deploys, nothing else.
   assert.equal(workflow.jobs.runtime, undefined);
   assert.deepEqual(workflow.jobs.verify.needs, ['unit', 'resolve-clouseau']);
-  assert.equal(deploy.jobs.promotion.steps.at(-1).run, './test/smoke.sh');
-  assert.equal(deploy.jobs.build.needs, 'promotion');
+  assert.equal(deploy.jobs.promotion, undefined);
+  assert.doesNotMatch(JSON.stringify([workflow, deploy]), /smoke\.sh/);
+  assert.equal(deploy.jobs.build.needs, undefined);
   assert.equal(deploy.jobs.deploy.needs, 'build');
   const step = workflow.jobs.verify.steps[0];
   assert.equal(step.name, 'Require passing unit and relay runtime checks');
@@ -73,7 +74,6 @@ test('CI verification requires only the quick unit job and fails closed; the rel
 test('native coverage requires original application sources and this run/attempt artifact', () => {
   const unit = workflow.jobs.unit;
   assert.ok(!JSON.stringify(unit).includes('secrets.'));
-  assert.ok(!JSON.stringify(deploy.jobs.promotion).includes('secrets.'));
   const upload = unit.steps.find(step => step.uses?.startsWith('actions/upload-artifact@'));
   const download = workflow.jobs.verify.steps.find(step => step.uses?.startsWith('actions/download-artifact@'));
   assert.equal(upload.with.name, download.with.name);
@@ -158,7 +158,8 @@ test('the scored route, repair bound, protected purpose and deployment handoff r
   assert.ok(Object.hasOwn(deploy.on, 'workflow_dispatch'));
   assert.deepEqual(deploy.on.push.branches, ['main']);
   assert.deepEqual(deploy.on.push.paths, config.deployment.paths.map(path => path.endsWith('/') ? path + '**' : path));
-  assert.equal(deploy.concurrency, undefined, 'PR smoke runs must not share the production queue');
+  assert.equal(deploy.concurrency.group, '${{ github.workflow }}-${{ github.ref }}');
+  assert.equal(deploy.concurrency['cancel-in-progress'], false);
   assert.equal(deploy.jobs.deploy.concurrency.group, 'croccante-production');
   assert.equal(deploy.jobs.deploy.concurrency['cancel-in-progress'], false);
   // Anything that replaces the live relay needs the owner's explicit confirmation.
