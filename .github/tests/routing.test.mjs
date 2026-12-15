@@ -17,7 +17,7 @@ function context(event, {draft = false, pullRequest = '', author = false, fork =
   return {
     github: {event_name: event, ref, repository: 'gaulatti/croccante', run_id: 1000, event: {deleted, pull_request: {number: 20, draft, head: {sha: head, repo: {full_name: fork ? 'external/contribution' : 'gaulatti/croccante'}}}}},
     inputs: {pull_request: pullRequest, check_author: author},
-    needs: {unit: {result: 'success'}, runtime: {result: 'success'}, 'assess-intent': {result: assessment, outputs: {assessment: JSON.stringify({record_digest: record ? 'a'.repeat(64) : '', repair_digest: repair ? 'b'.repeat(64) : ''})}}, 'approve-and-merge': {result: gate}},
+    needs: {unit: {result: 'success'}, 'assess-intent': {result: assessment, outputs: {assessment: JSON.stringify({record_digest: record ? 'a'.repeat(64) : '', repair_digest: repair ? 'b'.repeat(64) : ''})}}, 'approve-and-merge': {result: gate}},
   };
 }
 
@@ -38,7 +38,7 @@ for (const [label, c, verify, assess] of [
   ['author diagnostic', context('workflow_dispatch', {author: true}), false, false],
 ]) {
   test(`${label}: verification and privileged review are isolated with readable native checks`, () => {
-    for (const name of ['unit', 'runtime']) assert.equal(allowed(workflow.jobs[name].if, c), verify, name);
+    assert.equal(allowed(workflow.jobs.unit.if, c), verify, 'unit');
     assert.equal(evaluate(workflow.jobs.verify.name, c).coerceString(), verify ? 'verify' : 'metadata-only');
     assert.ok(allowed(workflow.jobs.verify.if, c, {success: false}));
     for (const step of workflow.jobs.verify.steps) assert.equal(allowed(step.if, c), verify);
@@ -50,17 +50,22 @@ for (const [label, c, verify, assess] of [
   });
 }
 
-test('unit and runtime verification remain parallel and their combined check fails closed', () => {
+test('CI verification requires only the quick unit job and fails closed; the relay smoke is deploy promotion', () => {
   assert.equal(workflow.jobs.unit.needs, 'resolve-clouseau');
-  assert.equal(workflow.jobs.runtime.needs, undefined);
-  assert.deepEqual(workflow.jobs.verify.needs, ['unit', 'runtime', 'resolve-clouseau']);
+  // The relay runtime smoke is not CI: it runs as the deploy workflow's
+  // promotion job and gates the production build.
+  assert.equal(workflow.jobs.runtime, undefined);
+  assert.deepEqual(workflow.jobs.verify.needs, ['unit', 'resolve-clouseau']);
+  assert.equal(deploy.jobs.promotion.steps.at(-1).run, './test/smoke.sh');
+  assert.equal(deploy.jobs.build.needs, 'promotion');
+  assert.equal(deploy.jobs.deploy.needs, 'build');
   const step = workflow.jobs.verify.steps[0];
   assert.equal(step.name, 'Require passing unit and relay runtime checks');
-  assert.match(step.run, /test "\$UNIT_RESULT" = success && test "\$RUNTIME_RESULT" = success/);
+  assert.match(step.run, /^test "\$UNIT_RESULT" = success$/);
   for (const result of ['failure', 'cancelled', 'skipped']) {
-    const c = context('pull_request'); c.needs.runtime.result = result;
+    const c = context('pull_request'); c.needs.unit.result = result;
     assert.ok(allowed(step.if, c, {success: false}));
-    assert.equal(evaluate(step.env.RUNTIME_RESULT, c).coerceString(), result);
+    assert.equal(evaluate(step.env.UNIT_RESULT, c).coerceString(), result);
     for (const later of workflow.jobs.verify.steps.slice(1)) assert.equal(allowed(later.if, c, {success: false}), false);
   }
 });
@@ -68,7 +73,7 @@ test('unit and runtime verification remain parallel and their combined check fai
 test('native coverage requires original application sources and this run/attempt artifact', () => {
   const unit = workflow.jobs.unit;
   assert.ok(!JSON.stringify(unit).includes('secrets.'));
-  assert.ok(!JSON.stringify(workflow.jobs.runtime).includes('secrets.'));
+  assert.ok(!JSON.stringify(deploy.jobs.promotion).includes('secrets.'));
   const upload = unit.steps.find(step => step.uses?.startsWith('actions/upload-artifact@'));
   const download = workflow.jobs.verify.steps.find(step => step.uses?.startsWith('actions/download-artifact@'));
   assert.equal(upload.with.name, download.with.name);

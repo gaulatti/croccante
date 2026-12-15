@@ -67,7 +67,7 @@ test('installation reuses independent verification, fails closed and cannot trig
   assert.ok(workflow.on.push.branches.includes('policy-install/**'));
   assert.equal(workflow.on.workflow_dispatch.inputs.install_reviewer, undefined);
   const c = context();
-  for (const name of ['unit', 'runtime', 'request-reassessment', 'apply-repair', 'check-author']) {
+  for (const name of ['unit', 'request-reassessment', 'apply-repair', 'check-author']) {
     assert.equal(allowed(workflow.jobs[name].if, c, {success: false}), false, name);
   }
   assert.equal(evaluate(workflow.jobs.verify.name, c).coerceString(), 'metadata-only');
