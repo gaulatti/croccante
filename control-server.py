@@ -14,7 +14,7 @@ import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 from capture_runtime import CaptureRuntime
 from destination_runtime import DestinationRuntime
@@ -25,8 +25,13 @@ from destination_store import (
     provider_from_environment,
     resolve_selection,
 )
+import mcp_metrics
+import mcp_oauth
+import pompeii_client
 import relay_metrics
 from filler_store import FillerStore, PreparationError, canonical_json
+from mcp_auth import Reply
+from mcp_tools import Readers
 
 
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/run/croccante"))
@@ -63,6 +68,25 @@ COMMAND_LOCK = threading.RLock()
 PREPARATION_LOCK = threading.Lock()
 DESTINATION_RUNTIME = DestinationRuntime(STATE_DIR, os.environ.get("RELAY_SUPERVISOR", "/usr/local/bin/relay-dest.sh"))
 DESTINATION_PROVIDER = None
+# MCP endpoint and OAuth sign-in proxy. Cognito is optional: without it, /oauth/authorize answers 503.
+MCP_PATH = "/mcp"
+MCP_BODY_LIMIT = 65536
+MCP_PUBLIC_BASE_URL = os.environ.get("MCP_PUBLIC_BASE_URL", "https://croccante.gaulatti.com").strip()
+_COGNITO_AUTHORIZE_URL = os.environ.get("MCP_COGNITO_AUTHORIZE_URL", "").strip()
+_COGNITO_TOKEN_URL = os.environ.get("MCP_COGNITO_TOKEN_URL", "").strip()
+_COGNITO_CLIENT_ID = os.environ.get("MCP_COGNITO_CLIENT_ID", "").strip()
+MCP_COGNITO = (
+    mcp_oauth.CognitoConfig(_COGNITO_AUTHORIZE_URL, _COGNITO_TOKEN_URL, _COGNITO_CLIENT_ID)
+    if _COGNITO_AUTHORIZE_URL and _COGNITO_TOKEN_URL and _COGNITO_CLIENT_ID
+    else None
+)
+MCP_OAUTH = mcp_oauth.OAuthProxy(
+    public_base_url=MCP_PUBLIC_BASE_URL,
+    cognito=MCP_COGNITO,
+    exchange=mcp_oauth.make_cognito_exchange(MCP_COGNITO) if MCP_COGNITO else None,
+)
+MCP_ENDPOINT = None
+MCP_LOCK = threading.Lock()
 
 
 def now() -> str:
@@ -401,6 +425,22 @@ def apply_command(
     return 200, state
 
 
+def mcp_endpoint():
+    """The MCP endpoint, built on first use so the MCP SDK is imported only for this route."""
+    global MCP_ENDPOINT
+    with MCP_LOCK:
+        if MCP_ENDPOINT is None:
+            from mcp_server import McpEndpoint
+
+            MCP_ENDPOINT = McpEndpoint(
+                authorize=pompeii_client.authorizer_from_environment().authorize,
+                readers=Readers(destinations=destination_state, as_aired=CAPTURE.snapshot, health=current_state),
+                server_version=os.environ.get("CROCCANTE_BUILD_VERSION", "development"),
+                resource_metadata_url=f"{MCP_PUBLIC_BASE_URL}/.well-known/oauth-protected-resource",
+            )
+        return MCP_ENDPOINT
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "croccante-control"
     sys_version = ""
@@ -449,7 +489,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_metrics(self) -> None:
         try:
-            body = (relay_metrics.collect() + self.filler_metrics() + relay_metrics.render_capture(CAPTURE.snapshot())).encode("utf-8")
+            body = (
+                relay_metrics.collect() + self.filler_metrics() + relay_metrics.render_capture(CAPTURE.snapshot())
+                + mcp_metrics.render()
+            ).encode("utf-8")
         except Exception:
             self.send_json(500, {"error": "metrics unavailable"})
             return
@@ -460,6 +503,44 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+    def read_mcp_body(self) -> bytes | None:
+        """The request body, or None when it exceeds the bounded size."""
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length > MCP_BODY_LIMIT:
+            return None
+        return self.rfile.read(length) if length > 0 else b""
+
+    def send_reply(self, reply: Reply) -> None:
+        self.send_response(reply.status)
+        for name, value in reply.headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(reply.body)))
+        self.end_headers()
+        self.wfile.write(reply.body)
+
+    def send_mcp(self) -> None:
+        body = self.read_mcp_body()
+        if body is None:
+            self.send_reply(Reply(413, (("Content-Type", "application/json"),), b'{"error":"request too large"}'))
+            return
+        self.send_reply(mcp_endpoint().handle_post(self.client_address[0], self.headers.get("Authorization"), body))
+
+    def send_oauth(self, method: str) -> bool:
+        """Answer an OAuth sign-in route. Returns False when the path is not one of them."""
+        parts = urlsplit(self.path)
+        if not mcp_oauth.handles(parts.path):
+            return False
+        body = self.read_mcp_body() if method == "POST" else b""
+        if body is None:
+            self.send_reply(Reply(413, (("Content-Type", "application/json"),), b'{"error":"request too large"}'))
+            return True
+        query = dict(parse_qsl(parts.query, keep_blank_values=True))
+        self.send_reply(MCP_OAUTH.handle(method, parts.path, query, self.headers, body))
+        return True
 
     def authenticated(self) -> bool:
         expected = read_text(TOKEN_FILE)
@@ -489,6 +570,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(401, {"error": "unauthorized"})
                 return
             self.send_metrics()
+            return
+        if path == MCP_PATH:
+            self.send_reply(Reply(405, (("Allow", "POST"),), b""))
+            return
+        if self.send_oauth("GET"):
             return
         route = (
             "filler" if path.startswith(FILLER_PATH)
@@ -656,6 +742,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
+        if path == MCP_PATH:
+            self.send_mcp()
+            return
+        if self.send_oauth("POST"):
+            return
         start_path = f"{PROGRAM_PATH}/start"
         stop_path = f"{PROGRAM_PATH}/stop"
         route = "start" if path == start_path else "stop" if path == stop_path else "unknown"

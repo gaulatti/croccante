@@ -19,9 +19,13 @@ RUN apk add --no-cache \
         ffmpeg \
         python3 \
         py3-boto3 \
+        py3-pip \
         ca-certificates \
     && update-ca-certificates \
     && mkdir -p /var/log/nginx /run/nginx /var/lib/croccante/as-aired
+
+COPY requirements-mcp.txt /tmp/requirements-mcp.txt
+RUN python3 -m pip install --no-cache-dir --break-system-packages -r /tmp/requirements-mcp.txt && rm /tmp/requirements-mcp.txt
 
 COPY nginx.conf        /etc/nginx/nginx.conf
 COPY relay-lib.sh      /usr/local/bin/relay-lib.sh
@@ -38,6 +42,7 @@ COPY filler_store.py   /usr/local/bin/filler_store.py
 COPY as_aired_capture.py /usr/local/bin/as_aired_capture.py
 COPY capture_runtime.py /usr/local/bin/capture_runtime.py
 COPY recording_manifest.py /usr/local/bin/recording_manifest.py
+COPY mcp_*.py pompeii_client.py /usr/local/bin/
 COPY entrypoint.sh     /entrypoint.sh
 
 RUN chmod +x /entrypoint.sh /usr/local/bin/relay-*.sh /usr/local/bin/healthcheck.sh /usr/local/bin/control-server.py

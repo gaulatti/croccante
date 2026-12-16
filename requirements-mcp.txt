@@ -1,0 +1,4 @@
+# MCP endpoint dependencies, installed by the image (see Dockerfile). The unit
+# tests stub both packages, so CI never installs this file.
+mcp==1.30.0
+grpcio==1.86.1

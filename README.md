@@ -81,6 +81,14 @@ RTMPS is handled natively by ffmpeg. Resolved URLs are injected at its I/O
 boundary from root-only runtime state, so keys never appear in process
 arguments. See [docs/architecture.md](docs/architecture.md).
 
+## MCP access for assistants
+
+`POST /mcp` serves three read-only Model Context Protocol tools (destinations,
+as-aired capture and health) to an assistant, signed in through Pompeii for
+`croccante:destinations:read`. No tool writes, and no tool returns a stream key.
+The connection steps, permission table, write rules, metrics and configuration
+are in [docs/mcp.md](docs/mcp.md).
+
 ## Publisher settings
 
 | Field      | Value                          |

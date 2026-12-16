@@ -265,6 +265,17 @@ control route becomes unavailable, Croccante keeps the last accepted state.
 Manual recovery uses the same API with a new idempotency key and sequence; a
 container restart is an emergency reset that returns the runtime to stopped.
 
+## MCP endpoint settings
+
+The MCP endpoint and its sign-in proxy are described in [mcp.md](mcp.md). Three
+operator settings govern them: `MCP_PUBLIC_BASE_URL` (public origin, default
+`https://croccante.gaulatti.com`), and the Cognito hosted-UI authorize URL,
+token URL and app client ID in `MCP_COGNITO_AUTHORIZE_URL`,
+`MCP_COGNITO_TOKEN_URL` and `MCP_COGNITO_CLIENT_ID`. Until the Cognito values
+are set, sign-in answers `503`. The Pompeii authorization endpoint is set with
+`POMPEII_AUTHORIZATION_GRPC_URL`. Metrics appear under `croccante_mcp_*` on the
+private `/metrics` scrape.
+
 ## Prometheus metrics
 
 `GET /metrics` is served by the existing private listener on port 8081 and uses
