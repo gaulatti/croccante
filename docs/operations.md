@@ -116,6 +116,108 @@ not automated by the workflow.
 Source evidence cannot stand in for the host evidence above: items 2 to 6 need
 a deploy to have actually run against the production host.
 
+## Blue/green relay (croccante#49-2)
+
+The relay runs as two colours, `croccante-blue` and `croccante-green`, behind a
+stream proxy `croccante-front` (`front/`). Renderers publish to the front on
+`127.0.0.1:1935`; the front forwards each new publisher connection to the active
+colour. Colours publish no host port. Only the front owns 1935.
+
+Layout on the host (`/opt/croccante`):
+
+| Path | Purpose |
+|------|---------|
+| `bluegreen/<colour>/as-aired` | As-aired records of that colour (own directory). |
+| volume `croccante-state-<colour>` | Per-colour state volume, mounted at `/var/lib/croccante/state`. |
+| `fillers/` | Shared filler versions, mounted read-only into both colours. |
+| `bluegreen/active` | The colour the front points at. Written only by `deploy/bluegreen.sh`. |
+| `bluegreen/front/active-upstream.conf` | The front's upstream file, mounted into the front. |
+
+Runtime state under `/run/croccante` is still wiped at container start by
+`entrypoint.sh`, so the state volume does not make session state durable across
+a restart. A stopped colour is therefore started and re-imported by a manual
+cutover or rollback before the front is moved to it.
+
+Commands (`deploy/bluegreen.sh`; run from the repository on the host, with
+`PROGRAM_ID`, `AWS_REGION`, `BG_FILLER_VERSION` and `BG_SELECTION_FILE` set):
+
+```bash
+deploy/bluegreen.sh status               # active colour, each colour, the front
+BG_IMAGE=ghcr.io/<owner>/croccante:<sha> deploy/bluegreen.sh deploy   # build idle colour, import, cut over, stop old
+deploy/bluegreen.sh cutover green        # manual cutover to a prepared colour
+deploy/bluegreen.sh rollback             # manual rollback to the other colour
+```
+
+`deploy` runs five logged steps: preflight, start the idle colour (wait for
+healthy), import (PUT destinations, GET the prepared filler), cutover, and
+record. Cutover validates the front with `nginx -t` before any reload, then the
+old colour releases its destination keys, the new colour opens them, and the old
+colour is stopped. Two colours never hold the same destination key at once.
+
+### Manual cutover
+
+Use this to move the relay to a colour that is already imported, for example
+after an incident on the active one.
+
+1. `deploy/bluegreen.sh status`. Confirm the target is `absent` or stopped and
+   the active colour is relaying.
+2. `deploy/bluegreen.sh cutover <target>`. It starts and imports the target if it
+   is stopped, then runs the same cutover as `deploy`.
+3. Confirm `status` shows the target running and healthy, the old colour stopped,
+   and the front on the target. Confirm the destination is receiving bytes.
+
+A cutover to the colour already active is a no-op and makes no docker call.
+
+### Manual rollback
+
+Use this when the new colour misbehaves after a deploy. The previous colour is
+still a stopped container with its previous image, so rollback needs no rebuild.
+
+1. `deploy/bluegreen.sh status`. Confirm the previous colour exists.
+2. `deploy/bluegreen.sh rollback`. It starts the previous colour, imports it,
+   moves the front back, releases the current colour's keys and stops it.
+3. Confirm `status` and the destination as in a manual cutover.
+
+If the previous colour is absent, rollback fails closed: deploy the previous
+image as a normal deploy instead.
+
+### Failure behaviour
+
+| Failure | Result |
+|---------|--------|
+| Idle colour not healthy | Idle colour removed. Active colour keeps relaying. |
+| Import fails at step 3 | Idle colour removed. Active colour keeps relaying (no key released, front not reloaded). |
+| `nginx -t` fails on the front | Front file restored. Nothing else changed; active colour keeps relaying. |
+| Release on the old colour fails | Front restored to the old colour; it keeps relaying. |
+| Start on the new colour fails | Old colour's keys reopened and front restored to it. |
+
+### Renderer contract
+
+Renderers (Palazzo, Alana) must reconnect to `127.0.0.1:1935` on drop, with a
+backoff of 1 s or less at first. The cutover moves a publisher by stopping the
+old colour's ingest, so the reconnect is what carries the program to the new
+colour. A renderer that does not reconnect loses the program until it is
+restarted. The measured destination gap is asserted under 5 s by the
+integration test (`test/integration/bluegreen_cutover.int.spec.py`), which no
+workflow runs.
+
+### Front reload
+
+A front change is a reload, not a restart, and it is validated first. Connections
+already open keep their old upstream until they close. The front config is
+`front/nginx.conf`; the active colour lives in `active-upstream.conf`. The
+hostname of a colour must resolve when `nginx -t` runs, so a colour is always
+started before the front points at it.
+
+### Not yet switched
+
+`.github/workflows/deploy.yml` still runs the single-container swap
+(`croccante` on `127.0.0.1:1935`). Switching it to `deploy/bluegreen.sh` (deploy
+only after green CI, drop the on-air wait) is a workflow change that this
+runbook does not perform. Until then the sections above describe the procedure
+the switched workflow will run, and a host migration (stop the single `croccante`
+container, start the front, and deploy the first colour) is a manual step.
+
 ## Destination secrets and IAM
 
 There is no production destination `.env` file. Store each destination in AWS
