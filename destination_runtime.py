@@ -58,9 +58,13 @@ class DestinationRuntime:
         started: list[subprocess.Popen[bytes]] = []
         try:
             for index, destination in enumerate(plan.destinations, start=1):
-                self._write_private(self.state_dir / f"dest-{index}.url", destination.url)
                 self._write_private(self.state_dir / f"dest-{index}.id", destination.destination_id)
-                process = subprocess.Popen([self.supervisor, str(index)])
+                # The resolved URL reaches the supervisor only through its process environment. It is never
+                # written to the state directory, so a restart re-resolves it from the pinned secret version.
+                process = subprocess.Popen(
+                    [self.supervisor, str(index)],
+                    env={**os.environ, "CROCCANTE_DESTINATION_URL": destination.url},
+                )
                 started.append(process)
                 self._write_private(self.state_dir / f"dest-{index}.wrapper.pid", str(process.pid))
             # Give every exec boundary enough time to fail fast (missing

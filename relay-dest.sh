@@ -2,8 +2,10 @@
 # One long-lived supervisor per destination.
 #
 # Invoked as: relay-dest.sh <index>
-# Reads its destination URL from $STATE_DIR/dest-<index>.url so no key material
-# is ever baked into a generated script or passed on the command line. A tiny
+# Reads its destination URL from CROCCANTE_DESTINATION_URL in its process
+# environment, which the control server sets when it starts this supervisor.
+# The URL is never written to disk, so no key material is baked into a
+# generated script or left in the state directory. A tiny
 # libavformat boundary shim replaces the harmless loopback output placeholder
 # from private process state only when ffmpeg opens its outbound connection.
 #
@@ -24,11 +26,14 @@ IDX="$1"
 . /usr/local/bin/relay-lib.sh
 
 LOG_TAG="dest-$IDX"
-URL_FILE="$STATE_DIR/dest-$IDX.url"
 STATE_FILE="$STATE_DIR/dest-$IDX.state"
 FFMPEG_PID_FILE="$STATE_DIR/dest-$IDX.ffmpeg.pid"
 
-DST=$(cat "$URL_FILE")
+DST="${CROCCANTE_DESTINATION_URL:-}"
+if [ -z "$DST" ]; then
+    echo "dest-$IDX: CROCCANTE_DESTINATION_URL is not set in the supervisor environment" >&2
+    exit 1
+fi
 DEST_ID=$(cat "$STATE_DIR/dest-$IDX.id")
 case "$DST" in
     srt://*)

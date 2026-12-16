@@ -151,6 +151,7 @@ class FillerStoreRuntimeTest(unittest.TestCase):
             **os.environ,
             "PROGRAM_ID": "program-a",
             "STATE_DIR": str(state),
+            "CROCCANTE_STATE_DIR": str(self.root / "persistent-state"),
             "FILLER_STORE_DIR": str(self.root / "api-fillers"),
             "CONTROL_TOKEN_FILE": str(token),
             "CONTROL_BIND": "127.0.0.1",

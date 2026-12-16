@@ -27,10 +27,17 @@ on:
       - 'filler_store.py'
       - 'relay_metrics.py'
   workflow_dispatch:
+  # The deploy waits for Croccante CI. It runs only when that CI run concluded success for a push to
+  # main, and it ships the commit CI verified (its head_sha), never the default branch tip (croccante#48-2).
+  workflow_run:
+    workflows: ['Croccante CI']
+    types: [completed]
 
 env:
   REGISTRY: ghcr.io
   IMAGE:    ghcr.io/${{ github.repository }}
+  # The commit CI verified. A workflow_run carries it as its head; a push or a dispatch uses github.sha.
+  SHIP_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -40,20 +47,66 @@ jobs:
   # ── 1. Build & push image to GHCR ─────────────────────────────────────────
   build:
     name: Build & push
-    if: github.event_name != 'pull_request'
+    # A push runs this workflow but builds nothing; the build waits for Croccante CI (workflow_run).
+    # A manual dispatch builds as before. A CI run builds only when it concluded success for a push to main.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    outputs:
+      # Whether this commit changed a file the image is built from.
+      shipped: ${{ steps.ship.outputs.shipped }}
+      # The image digest the deploy pulls, so the deployed image is exactly the one built here.
+      digest: ${{ steps.build.outputs.digest }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHIP_SHA }}
+          # HEAD^ is needed to see which files this commit changed.
+          fetch-depth: 2
+
+      - name: Decide whether the shipped files changed
+        id: ship
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          # A manual dispatch always ships, as it did before this gate.
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            echo "shipped=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Only a change to a file the image is built from replaces the live relay. Docs, tests, review
+          # policy and this workflow never do. The case list below must match on.push.paths.
+          if ! changed=$(git diff --name-only HEAD^ HEAD); then
+            echo "::warning::cannot diff HEAD^ to HEAD; shipping this commit"
+            echo "shipped=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          shipped=false
+          while IFS= read -r path; do
+            case "$path" in
+              Dockerfile|nginx.conf|entrypoint.sh|healthcheck.sh|relay-lib.sh|relay-dest.sh|relay-start.sh|relay-stop.sh|control-server.py|as_aired_capture.py|capture_runtime.py|recording_manifest.py|destination_runtime.py|destination_store.py|destination_url_shim.c|filler_store.py|relay_metrics.py)
+                shipped=true ;;
+            esac
+          done <<EOF
+          $changed
+          EOF
+          echo "shipped=$shipped" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
+        if: steps.ship.outputs.shipped == 'true'
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
+        if: steps.ship.outputs.shipped == 'true'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -61,23 +114,34 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push
+        id: build
+        if: steps.ship.outputs.shipped == 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
           push: true
           tags: |
             ${{ env.IMAGE }}:latest
-            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:${{ env.SHIP_SHA }}
           cache-from: type=gha
           cache-to:   type=gha,mode=max
           build-args: |
-            BUILD_VERSION=${{ github.sha }}
+            BUILD_VERSION=${{ env.SHIP_SHA }}
 
   # ── 2. Deploy to server via SSH ────────────────────────────────────────────
   deploy:
     name: Deploy
     needs: build
-    if: github.event_name != 'pull_request'
+    # Deploys only a CI-verified commit that shipped: a manual dispatch, or a CI run that concluded success
+    # for a push to main. A failing CI run, a pull request run and a bare push never deploy.
+    if: >-
+      needs.build.result == 'success' &&
+      needs.build.outputs.shipped == 'true' &&
+      (github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'workflow_run' &&
+          github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.head_branch == 'main'))
     runs-on: ubuntu-latest
     # Configure this environment in repo settings to gate deploys behind a
     # manual approval. Deploying interrupts a live broadcast for a few seconds.
@@ -100,7 +164,8 @@ jobs:
           # login is dropped again before the step ends.
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GHCR_USER:  ${{ github.repository_owner }}
-          IMAGE_REF:  ${{ env.IMAGE }}:${{ github.sha }}
+          # Pinned by digest: the pulled image is exactly the one the build job pushed.
+          IMAGE_REF:  ${{ env.IMAGE }}@${{ needs.build.outputs.digest }}
           IMAGE_LATEST: ${{ env.IMAGE }}:latest
           PROGRAM_ID: ${{ vars.PROGRAM_ID }}
           AWS_REGION: ${{ vars.AWS_REGION }}
@@ -154,7 +219,7 @@ jobs:
             test -n "$AWS_REGION" || fail "AWS_REGION is not set"
 
             step "preparing the host directories and the broadcast-control network"
-            mkdir -p /opt/croccante/fillers /opt/croccante/as-aired || fail "mkdir /opt/croccante/fillers /opt/croccante/as-aired"
+            mkdir -p /opt/croccante/fillers /opt/croccante/as-aired /opt/croccante/state || fail "mkdir /opt/croccante/fillers /opt/croccante/as-aired /opt/croccante/state"
             docker network inspect broadcast-control >/dev/null 2>&1 || docker network create broadcast-control >/dev/null || fail "docker network create broadcast-control"
 
             # croccante#39: never replace a container that is carrying picture.
@@ -202,6 +267,7 @@ jobs:
               --mount type=bind,src=/opt/croccante/aws-credentials,dst=/run/secrets/aws-credentials,readonly \
               --mount type=bind,src=/opt/croccante/fillers,dst=/var/lib/croccante/fillers \
               --mount type=bind,src=/opt/croccante/as-aired,dst=/var/lib/croccante/as-aired \
+              --mount type=bind,src=/opt/croccante/state,dst=/var/lib/croccante/state \
               -p 127.0.0.1:1935:1935 \
               "$IMAGE_REF" >/dev/null || fail "docker run croccante from $IMAGE_REF"
             END=$(date +%s%3N)

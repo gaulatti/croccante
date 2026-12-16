@@ -67,6 +67,12 @@ def count_unknown_destination_key(level: str) -> None:
 CAPTURE_ROOT = Path("/var/lib/croccante/as-aired")
 CAPTURE_INTERVAL_SECONDS = 1.0
 RTMP_APP = os.environ.get("RTMP_APP", "live")
+# Durable lifecycle record for restart recovery (croccante#48-2). It lives on a volume, so it outlives
+# the container. It holds the requested state, identities, the filler version and the destination
+# references (id, secret, pinned version). It never holds a resolved URL.
+PERSISTENT_STATE_DIR = Path(os.environ.get("CROCCANTE_STATE_DIR", "/var/lib/croccante/state"))
+SESSION_RECORD = PERSISTENT_STATE_DIR / "session.json"
+SESSION_RECORD_SCHEMA = 1
 CAPTURE = CaptureRuntime(CAPTURE_ROOT)
 COMMAND_LOCK = threading.RLock()
 PREPARATION_LOCK = threading.Lock()
@@ -253,6 +259,94 @@ def record_command(key: str, record: dict[str, object]) -> None:
     atomic_write(CONTROL_DIR / "last.sequence", str(record["sequence"]))
 
 
+def persist_session(
+    requested: str,
+    *,
+    session_id: str | None = None,
+    started_at: str | None = None,
+    stopped_at: str | None = None,
+    filler_version: str | None = None,
+    selection: DestinationSelection | None = None,
+) -> None:
+    """Write the durable lifecycle record. It holds references only, never a resolved URL (croccante#48-2)."""
+    record = {
+        "schema": SESSION_RECORD_SCHEMA,
+        "programId": PROGRAM_ID,
+        "requestedState": requested,
+        "sessionId": session_id,
+        "startedAt": started_at,
+        "stoppedAt": stopped_at,
+        "fillerVersion": filler_version,
+        "destinationVersion": selection.version if selection else None,
+        "destinationSelectionHash": selection.selection_hash if selection else None,
+        "destinations": [
+            {"id": item.destination_id, "secretId": item.secret_id, "versionId": item.version_id}
+            for item in selection.references
+        ] if selection else [],
+    }
+    PERSISTENT_STATE_DIR.mkdir(parents=True, exist_ok=True)
+    temporary = SESSION_RECORD.with_name(f".{SESSION_RECORD.name}.{os.getpid()}.tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(canonical_json(record) + "\n")
+    os.replace(temporary, SESSION_RECORD)
+
+
+def load_session_record() -> dict[str, object] | None:
+    raw = read_text(SESSION_RECORD)
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        print("[control] session record is unreadable; nothing is re-adopted", flush=True)
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def readopt_session() -> None:
+    """Re-adopt a session that was started before this process ran (croccante#48-2).
+
+    The filler and the pinned destination references come from the durable record. Each destination URL
+    is resolved again from its pinned secret version and reaches only a supervisor's process environment.
+    If that cannot be done, the requested state stays started and the session reports failed, so health
+    shows it instead of a silent stop.
+    """
+    record = load_session_record()
+    if record is None or record.get("requestedState") != "started":
+        return
+    filler_version = record.get("fillerVersion")
+    reason: str | None = None
+    try:
+        if not isinstance(filler_version, str) or not FILLER_STORE.ready_for_start(filler_version):
+            raise DestinationError("filler_not_prepared")
+        references = record.get("destinations")
+        selection = parse_selection({
+            "version": record.get("destinationVersion"),
+            "destinations": [
+                {"id": item.get("id"), "secretId": item.get("secretId"), "versionId": item.get("versionId")}
+                for item in references
+            ] if isinstance(references, list) else None,
+        })
+        if selection.selection_hash != record.get("destinationSelectionHash"):
+            raise DestinationError("selection_hash_mismatch")
+        DESTINATION_RUNTIME.activate(resolve_destinations(selection))
+    except (DestinationError, PreparationError, OSError, AttributeError, KeyError, TypeError, ValueError) as exc:
+        reason = getattr(exc, "reason", type(exc).__name__)
+    if isinstance(record.get("sessionId"), str):
+        atomic_write(CONTROL_DIR / "session.id", record["sessionId"])
+    if isinstance(record.get("startedAt"), str):
+        atomic_write(CONTROL_DIR / "started.at", record["startedAt"])
+    if isinstance(filler_version, str):
+        atomic_write(CONTROL_DIR / "active-filler.version", filler_version)
+    atomic_write(CONTROL_DIR / "requested.state", "started")
+    if reason is None:
+        capture_started(str(filler_version))
+        print(f"[control] re-adopted the started session for program={PROGRAM_ID}", flush=True)
+    else:
+        print(f"[control] session re-adoption failed ({reason}); requested state stays started", flush=True)
+
+
 def destination_provider():
     global DESTINATION_PROVIDER
     if DESTINATION_PROVIDER is None:
@@ -373,18 +467,29 @@ def apply_command(
                 return 503 if exc.reason in {"secret_unavailable", "provider_unavailable"} else 422, state
             try:
                 session_id = str(uuid.uuid4())
+                started_at = now()
                 atomic_write(CONTROL_DIR / "session.id", session_id)
-                atomic_write(CONTROL_DIR / "started.at", now())
+                atomic_write(CONTROL_DIR / "started.at", started_at)
                 (CONTROL_DIR / "stopped.at").unlink(missing_ok=True)
                 (HOOK_DIR / "publisher.seen").unlink(missing_ok=True)
                 if (HOOK_DIR / "publisher").exists():
                     atomic_write(HOOK_DIR / "publisher.seen", now())
                 atomic_write(CONTROL_DIR / "active-filler.version", filler_version)
+                # The durable record is written before the public transition, so a committed start is
+                # re-adopted after a restart and a failed write leaves nothing to re-adopt.
+                persist_session(
+                    "started", session_id=session_id, started_at=started_at,
+                    filler_version=filler_version, selection=destination_selection,
+                )
                 # Commit the public lifecycle transition last. Supervisors
                 # cannot open destinations while this remains stopped.
                 atomic_write(CONTROL_DIR / "requested.state", "started")
             except OSError:
                 DESTINATION_RUNTIME.deactivate()
+                try:
+                    persist_session("stopped", stopped_at=now())
+                except OSError:
+                    pass
                 state = current_state()
                 state["error"] = "runtime_activation_failed"
                 return 503, state
@@ -395,10 +500,18 @@ def apply_command(
             result = "already-stopped"
             DESTINATION_RUNTIME.deactivate()
         else:
+            stopped_at = now()
+            # Persist the stop first: a restart must never re-adopt a session the operator stopped.
+            try:
+                persist_session("stopped", stopped_at=stopped_at)
+            except OSError:
+                state = current_state()
+                state["error"] = "runtime_state_unwritable"
+                return 503, state
             atomic_write(CONTROL_DIR / "requested.state", "stopped")
             (HOOK_DIR / "publisher.seen").unlink(missing_ok=True)
             (CONTROL_DIR / "active-filler.version").unlink(missing_ok=True)
-            atomic_write(CONTROL_DIR / "stopped.at", now())
+            atomic_write(CONTROL_DIR / "stopped.at", stopped_at)
             DESTINATION_RUNTIME.deactivate()
             result = "stopped"
             CAPTURE.stop()
@@ -897,6 +1010,8 @@ def main() -> None:
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, stop_runtime)
     signal.signal(signal.SIGINT, stop_runtime)
+    # Re-adopt before the lifecycle API accepts a request, so no command races the restart (croccante#48-2).
+    readopt_session()
     server = ThreadingHTTPServer((CONTROL_BIND, CONTROL_PORT), Handler)
     print(f"[control] listening on {CONTROL_BIND}:{CONTROL_PORT} for program={PROGRAM_ID}", flush=True)
     server.serve_forever()

@@ -46,6 +46,10 @@ tail -F "$HOOK_LOG" 2>/dev/null &
 
 mkdir -p "${FILLER_STORE_DIR:-/var/lib/croccante/fillers}"
 
+# Durable lifecycle record (requested state, identities, filler version, destination references; never a
+# resolved URL). A persisted session is re-adopted by control-server, not here (croccante#48-2).
+mkdir -p "${CROCCANTE_STATE_DIR:-/var/lib/croccante/state}"
+
 # The lifecycle surface is a separate process so nginx remains the RTMP PID 1.
 # It receives the token through a mounted file, never a command-line argument.
 /usr/local/bin/control-server.py &

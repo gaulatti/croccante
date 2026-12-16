@@ -294,9 +294,10 @@ class RuntimeLifecycleTest(unittest.TestCase):
         try:
             self.assertEqual(runtime.public_ids(), ["d0", "d1"])
             self.assertEqual((self.root / "dest.count").read_text().strip(), "2")
-            self.assertEqual((self.root / "dest-1.url").read_text().strip(), "rtmp://one.example/live/key-one")
+            # croccante#48-2: no resolved URL is written to the state directory.
+            self.assertEqual(list(self.root.glob("dest-*.url")), [])
+            self.assertNotIn("key-one", "".join(p.read_text(errors="ignore") for p in self.root.rglob("*") if p.is_file()))
             self.assertEqual((self.root / "dest-2.id").read_text().strip(), "d1")
-            self.assertEqual((self.root / "dest-1.url").stat().st_mode & 0o777, 0o600)
         finally:
             runtime.deactivate()
         self.assertEqual(runtime.public_ids(), [])
@@ -319,7 +320,7 @@ class RuntimeLifecycleTest(unittest.TestCase):
         runtime = DestinationRuntime(self.root, "/missing/relay-dest.sh")
         outcomes = [started, FileNotFoundError("exec failed")]
 
-        def launch(command: list[str]) -> object:
+        def launch(command: list[str], **_kwargs: object) -> object:
             outcome = outcomes.pop(0)
             if isinstance(outcome, Exception):
                 raise outcome

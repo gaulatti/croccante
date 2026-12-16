@@ -130,6 +130,7 @@ class ControlServerCase(unittest.TestCase):
         environment = {
             "PROGRAM_ID": PROGRAM,
             "STATE_DIR": str(self.state),
+            "CROCCANTE_STATE_DIR": str(self.root / "persistent-state"),
             "FILLER_STORE_DIR": str(self.root / "fillers"),
             "CONTROL_TOKEN_FILE": str(self.token),
             "CONTROL_BIND": "127.0.0.1",
@@ -662,7 +663,11 @@ class StartStopTest(ControlServerCase):
         self.assertTrue(payload["destinations"][0]["supervisorHealthy"])
         self.assertTrue(UUID_PATTERN.fullmatch(payload["sessionId"]))
         self.assertNotIn("fictional-key", json.dumps(payload))
-        self.assertEqual((self.state / "dest-1.url").read_text().strip(), "rtmp://ingest.example/live/fictional-key-a")
+        # croccante#48-2: the resolved URL is never written to disk; it reaches the supervisor only through its environment.
+        self.assertEqual(list(self.state.glob("dest-*.url")), [])
+        self.assertNotIn("fictional-key-a", "".join(
+            path.read_text(encoding="utf-8", errors="ignore") for path in self.state.rglob("*") if path.is_file()
+        ))
 
         stopped_status, stopped = self.stop()
         self.assertEqual(stopped_status, 200, stopped)
@@ -1040,6 +1045,7 @@ class ProcessEntryPointTest(unittest.TestCase):
         self.environment = {
             "PROGRAM_ID": PROGRAM,
             "STATE_DIR": str(self.root / "state"),
+            "CROCCANTE_STATE_DIR": str(self.root / "persistent-state"),
             "FILLER_STORE_DIR": str(self.root / "fillers"),
             "CONTROL_TOKEN_FILE": str(token),
             "CONTROL_BIND": "127.0.0.1",
