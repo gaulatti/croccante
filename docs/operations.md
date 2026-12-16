@@ -367,6 +367,45 @@ control route becomes unavailable, Croccante keeps the last accepted state.
 Manual recovery uses the same API with a new idempotency key and sequence; a
 container restart is an emergency reset that returns the runtime to stopped.
 
+## Internal handover API
+
+Handover moves one program's non-secret state to a successor and releases the
+outgoing instance in a fixed order. These routes are internal: they sit on the
+private `broadcast-control` network beside the lifecycle API and are never
+routed through the public front.
+
+- `GET /internal/handover` exports the program's binding as a `handover-v1`
+  document. A started program carries its bound filler version, its destination
+  references (destination id, secret id, secret version id) and the selection
+  hash. A stopped program exports no bindings.
+- `PUT /internal/handover` validates an incoming document and answers `accepted`
+  with the canonical form. It is refused with `409` unless the program is stopped.
+  It refuses, with `422`, a document whose filler version or any secret version is
+  not known locally, a selection hash that does not match its references, a
+  different `programId`, or an unsupported `schemaVersion`. It does not start,
+  stop or bind outputs: a Start still goes through the normal command path.
+- `POST /internal/programs/{programId}/release` releases outputs first and the
+  publisher second. Outputs are released by the Stop transition without waiting
+  for the publisher; the publisher binding and the bound filler are then cleared.
+  A failed output release stops the sequence before the publisher is touched and
+  answers `503`. Successor renderers must not open a destination until this order
+  has completed, so two colours never hold the same destination key.
+
+Both routes require the control bearer token in `Authorization` and a second
+secret in the `X-Handover-Token` header. That second secret is read from the file
+named by `HANDOVER_TOKEN_FILE`. When the variable is unset or empty, the internal
+surface refuses every request with `401`.
+
+The wire contract is [contracts/handover-v1.schema.json](../contracts/handover-v1.schema.json).
+A handover document contains identifiers only. It never contains a secret value,
+a resolved output URL, a stream key or a host.
+
+Renderers that consume the program's output must reconnect after a drop, starting
+with a backoff of 1 second or less. That contract belongs to the renderers
+themselves; Croccante does not reconnect on their behalf.
+
+Outcomes are counted in `croccante_handover_total` (see Prometheus metrics).
+
 ## MCP endpoint settings
 
 The MCP endpoint and its sign-in proxy are described in [mcp.md](mcp.md). Three
@@ -410,6 +449,7 @@ publisher stream names, and error contents.
 | `croccante_relay_retries_total`, `croccante_relay_backoff_seconds` | Retry pressure and current delay. |
 | `croccante_filler_activations_total` | Publisher-gap coverage activations. |
 | `croccante_control_request*` | Private lifecycle and scrape request count/result/duration. |
+| `croccante_handover_total` | Handover export, import and release outcomes, labelled by operation and bounded outcome. |
 
 The image build injects the Git commit SHA as the build version. Local images
 default to `development`. Runtime counters reset with the container, as normal

@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://croccante.gaulatti.com/contracts/handover-v1.schema.json",
+  "title": "Croccante program handover v1",
+  "description": "Identifiers only. No secret value, resolved output URL, stream key, host or passphrase may appear in a handover document.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "programId", "exportedAt", "session", "filler", "destinations"],
+  "properties": {
+    "schemaVersion": {"const": "handover-v1"},
+    "programId": {"type": "string", "minLength": 1, "maxLength": 200},
+    "exportedAt": {"$ref": "#/$defs/timestamp"},
+    "session": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requestedState", "sessionId"],
+      "properties": {
+        "requestedState": {"enum": ["started", "stopped"]},
+        "sessionId": {"oneOf": [{"$ref": "#/$defs/uuid"}, {"type": "null"}]}
+      }
+    },
+    "filler": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["activeVersion"],
+      "properties": {
+        "activeVersion": {"oneOf": [{"$ref": "#/$defs/fillerVersion"}, {"type": "null"}]}
+      }
+    },
+    "destinations": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "selectionHash", "references"],
+      "properties": {
+        "version": {"oneOf": [{"$ref": "#/$defs/destinationVersion"}, {"type": "null"}]},
+        "selectionHash": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
+        "references": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "secretId", "versionId"],
+            "properties": {
+              "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},
+              "secretId": {"type": "string", "pattern": "^[A-Za-z0-9/_+=,.@:-]{1,512}$"},
+              "versionId": {"$ref": "#/$defs/destinationVersion"}
+            }
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"session": {"properties": {"requestedState": {"const": "stopped"}}}}},
+      "then": {
+        "properties": {
+          "filler": {"properties": {"activeVersion": {"type": "null"}}},
+          "destinations": {
+            "properties": {
+              "version": {"type": "null"},
+              "selectionHash": {"type": "null"},
+              "references": {"maxItems": 0}
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "filler": {"properties": {"activeVersion": {"$ref": "#/$defs/fillerVersion"}}},
+          "destinations": {
+            "properties": {
+              "version": {"$ref": "#/$defs/destinationVersion"},
+              "selectionHash": {"$ref": "#/$defs/sha256"},
+              "references": {"minItems": 1}
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "timestamp": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?Z$"},
+    "uuid": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "fillerVersion": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$"},
+    "destinationVersion": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"}
+  }
+}

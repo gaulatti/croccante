@@ -25,11 +25,13 @@ from destination_store import (
     provider_from_environment,
     resolve_selection,
 )
+import handover as handover_api
 import mcp_metrics
 import mcp_oauth
 import pompeii_client
 import relay_metrics
 from filler_store import FillerStore, PreparationError, canonical_json
+from handover import HandoverError, ProgramBinding
 from mcp_auth import Reply
 from mcp_tools import Readers
 
@@ -39,6 +41,8 @@ CONTROL_DIR = STATE_DIR / "control"
 HOOK_DIR = STATE_DIR / "hooks"
 PROGRAM_ID = os.environ["PROGRAM_ID"]
 TOKEN_FILE = Path(os.environ.get("CONTROL_TOKEN_FILE", "/run/secrets/croccante-control-token"))
+# Internal handover surface. Unset means disabled: every internal request is refused.
+HANDOVER_TOKEN_FILE = os.environ.get("HANDOVER_TOKEN_FILE", "").strip()
 CONTROL_BIND = os.environ.get("CONTROL_BIND", "0.0.0.0")
 CONTROL_PORT = int(os.environ.get("CONTROL_PORT", "8081"))
 PROGRAM_PATH = f"/v1/programs/{quote(PROGRAM_ID, safe='')}/session"
@@ -425,6 +429,61 @@ def apply_command(
     return 200, state
 
 
+class ControlHandoverOps:
+    """Binds the handover module to this program's real runtime state."""
+
+    def binding(self) -> ProgramBinding:
+        active = DESTINATION_RUNTIME.active
+        return ProgramBinding(
+            requested_state=requested_state(),
+            session_id=read_text(CONTROL_DIR / "session.id") or None,
+            filler_version=read_text(CONTROL_DIR / "active-filler.version") or None,
+            destinations=active.selection if active else None,
+        )
+
+    def is_stopped(self) -> bool:
+        return requested_state() == "stopped"
+
+    def known_filler(self, version: str) -> bool:
+        try:
+            return FILLER_STORE.ready_for_start(version)
+        except PreparationError:
+            return False
+
+    def known_secret(self, secret_id: str, version_id: str) -> bool:
+        # Resolution is used only to confirm the exact version exists; the secret
+        # value is discarded here and never reaches a handover document.
+        try:
+            destination_provider().get(secret_id, version_id)
+        except DestinationError as exc:
+            if exc.reason in handover_api.UNAVAILABLE_REASONS:
+                raise HandoverError(exc.reason) from exc
+            return False
+        except Exception as exc:
+            raise HandoverError("secret_unavailable") from exc
+        return True
+
+    def now(self) -> str:
+        return handover_api.format_timestamp(datetime.now(timezone.utc))
+
+    def release_outputs(self) -> None:
+        # Same transition as Stop, without waiting on the publisher: outputs go first.
+        if requested_state() != "stopped":
+            atomic_write(CONTROL_DIR / "requested.state", "stopped")
+            atomic_write(CONTROL_DIR / "stopped.at", now())
+            DESTINATION_RUNTIME.deactivate()
+            CAPTURE.stop()
+        else:
+            DESTINATION_RUNTIME.deactivate()
+
+    def release_publisher(self) -> None:
+        (HOOK_DIR / "publisher.seen").unlink(missing_ok=True)
+        (CONTROL_DIR / "active-filler.version").unlink(missing_ok=True)
+
+
+CONTROL_HANDOVER_OPS = ControlHandoverOps()
+
+
 def mcp_endpoint():
     """The MCP endpoint, built on first use so the MCP SDK is imported only for this route."""
     global MCP_ENDPOINT
@@ -491,7 +550,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = (
                 relay_metrics.collect() + self.filler_metrics() + relay_metrics.render_capture(CAPTURE.snapshot())
-                + mcp_metrics.render()
+                + mcp_metrics.render() + handover_api.render_metrics()
             ).encode("utf-8")
         except Exception:
             self.send_json(500, {"error": "metrics unavailable"})
@@ -542,6 +601,27 @@ class Handler(BaseHTTPRequestHandler):
         self.send_reply(MCP_OAUTH.handle(method, parts.path, query, self.headers, body))
         return True
 
+    def send_handover(self, method: str, path: str) -> None:
+        """Internal handover and release routes. The handover module decides every answer."""
+        self.begin_metric(handover_api.route_label(path))
+        body: bytes | None = b""
+        if method == "PUT":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = 0
+            body = None if length > handover_api.MAX_BODY_BYTES else self.rfile.read(max(length, 0))
+        handover_token = read_text(Path(HANDOVER_TOKEN_FILE)) if HANDOVER_TOKEN_FILE else ""
+        with COMMAND_LOCK:
+            status, payload = handover_api.handle(
+                method, path, self.headers, body,
+                program_id=PROGRAM_ID,
+                control_token=read_text(TOKEN_FILE),
+                handover_token=handover_token,
+                ops=CONTROL_HANDOVER_OPS,
+            )
+        self.send_json(status, payload)
+
     def authenticated(self) -> bool:
         expected = read_text(TOKEN_FILE)
         supplied = self.headers.get("Authorization", "")
@@ -573,6 +653,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == MCP_PATH:
             self.send_reply(Reply(405, (("Allow", "POST"),), b""))
+            return
+        if handover_api.is_internal(path):
+            self.send_handover("GET", path)
             return
         if self.send_oauth("GET"):
             return
@@ -636,6 +719,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
+        if handover_api.is_internal(path):
+            self.send_handover("PUT", path)
+            return
         route = "destinations" if path.startswith(DESTINATION_PATH) else "filler"
         self.begin_metric(route)
         if not self.authorize_and_scope():
@@ -744,6 +830,9 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == MCP_PATH:
             self.send_mcp()
+            return
+        if handover_api.is_internal(path):
+            self.send_handover("POST", path)
             return
         if self.send_oauth("POST"):
             return
