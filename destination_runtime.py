@@ -11,7 +11,10 @@ from destination_store import DestinationError, ResolvedSelection
 
 
 class DestinationRuntime:
-    def __init__(self, state_dir: Path, supervisor: str = "/usr/local/bin/relay-dest.sh") -> None:
+    """The supervisors of one program. Its state_dir is that program's directory only."""
+
+    def __init__(self, program_id: str, state_dir: Path, supervisor: str = "/usr/local/bin/relay-dest.sh") -> None:
+        self.program_id = program_id
         self.state_dir = state_dir
         self.supervisor = supervisor
         self.processes: list[subprocess.Popen[bytes]] = []
@@ -62,7 +65,7 @@ class DestinationRuntime:
                 # The resolved URL reaches the supervisor only through its process environment. It is never
                 # written to the state directory, so a restart re-resolves it from the pinned secret version.
                 process = subprocess.Popen(
-                    [self.supervisor, str(index)],
+                    [self.supervisor, self.program_id, str(index)],
                     env={**os.environ, "CROCCANTE_DESTINATION_URL": destination.url},
                 )
                 started.append(process)

@@ -29,8 +29,8 @@ import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urlencode
 
-os.environ.setdefault("PROGRAM_ID", "bounded-test-program")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -48,7 +48,13 @@ SELECTION = {
     "version": "destinations-v1",
     "destinations": [{"id": "sink-a", "secretId": "secret-a", "versionId": "version-a"}],
 }
+PUBLISH_TOKENS = {
+    "program-a": "fictional-publish-token-A",
+    "program-b": "fictional-publish-token-B",
+}
 SECRETS = {
+    # Publish tokens live beside destination secrets, under the same fictional provider.
+    **{f"croccante/programs/{name}/publish-token": {"AWSCURRENT": {"token": token}} for name, token in PUBLISH_TOKENS.items()},
     "secret-a": {
         "version-a": {"scheme": "rtmp", "host": "ingest.example", "application": "live", "streamKey": "fictional-key-a"},
         "bad-payload": {"scheme": "gopher", "host": "ingest.example", "application": "live", "streamKey": "fictional-key-c"},
@@ -106,9 +112,8 @@ class ControlServerCase(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
-        self.state = self.root / "state"
-        self.state.mkdir()
-        (self.state / "hooks").mkdir()
+        self.state_root = self.root / "state"
+        self.state_root.mkdir()
         self.token = self.root / "token"
         self.token.write_text(f"{TOKEN}\n", encoding="utf-8")
         self.secrets = self.root / "secrets.json"
@@ -120,7 +125,7 @@ class ControlServerCase(unittest.TestCase):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(contextlib.redirect_stdout(self.output))
-        stack.enter_context(patch.object(relay_metrics, "STATE_DIR", self.state))
+        stack.enter_context(patch.object(relay_metrics, "STATE_DIR", self.state_root))
         # Skip only the runtime's fixed half-second exec-settle pause.
         stack.enter_context(patch.object(
             destination_runtime, "time", types.SimpleNamespace(sleep=lambda _seconds: None, monotonic=time.monotonic)
@@ -128,8 +133,7 @@ class ControlServerCase(unittest.TestCase):
         relay_metrics._control_counts.clear()
         relay_metrics._control_duration_sums.clear()
         environment = {
-            "PROGRAM_ID": PROGRAM,
-            "STATE_DIR": str(self.state),
+            "STATE_DIR": str(self.state_root),
             "CROCCANTE_STATE_DIR": str(self.root / "persistent-state"),
             "FILLER_STORE_DIR": str(self.root / "fillers"),
             "CONTROL_TOKEN_FILE": str(self.token),
@@ -144,9 +148,10 @@ class ControlServerCase(unittest.TestCase):
         # explicit non-production configuration stays in place for the test.
         stack.enter_context(patch.dict(os.environ, environment, clear=False))
         self.cs = load_server(environment)
-        self.cs.CONTROL_DIR.mkdir(parents=True, exist_ok=True)
-        (self.cs.CONTROL_DIR / "commands").mkdir(exist_ok=True)
-        (self.cs.CONTROL_DIR / "destination-commands").mkdir(exist_ok=True)
+        # One program, created the way a first authenticated PUT creates it.
+        self.cs.REGISTRY.create(PROGRAM)
+        self.program = self.cs.REGISTRY.get(PROGRAM)
+        self.state = self.program.directory
         self.server = None
         if self.start_server:
             self.server = self.cs.ThreadingHTTPServer(("127.0.0.1", 0), self.cs.Handler)
@@ -160,7 +165,7 @@ class ControlServerCase(unittest.TestCase):
             self.server.shutdown()
             self.server.server_close()
             self.thread.join(timeout=5)
-        self.cs.DESTINATION_RUNTIME.deactivate()
+        self.program.destinations.deactivate()
         self.temporary.cleanup()
 
     # helpers ---------------------------------------------------------------
@@ -183,7 +188,7 @@ class ControlServerCase(unittest.TestCase):
         return f"/v1/programs/{PROGRAM}/session{suffix}"
 
     def prepare_version(self, version: str = "v1") -> None:
-        directory = self.cs.FILLER_STORE.program_root / version
+        directory = self.program.filler.program_root / version
         directory.mkdir()
         (directory / "filler.flv").write_bytes(OUTPUT_BYTES)
         (directory / "manifest.json").write_text(json.dumps({
@@ -219,7 +224,7 @@ class ControlServerCase(unittest.TestCase):
                 self.write_state(f"dest-{index}.ffmpeg.pid", ffmpeg_pid)
 
     def request_with_runtime(self, runtime: RecordingRuntime) -> None:
-        self.cs.DESTINATION_RUNTIME = runtime
+        self.program.destinations = runtime
 
 
 class StateFileHelpersTest(ControlServerCase):
@@ -261,26 +266,26 @@ class StateFileHelpersTest(ControlServerCase):
         self.assertEqual(self.cs.load_json(path), {"ok": True})
 
     def test_last_command_reports_corruption_without_raising(self) -> None:
-        self.assertIsNone(self.cs.load_last_command())
-        (self.cs.CONTROL_DIR / "last-command.json").write_text("{", encoding="utf-8")
-        self.assertEqual(self.cs.load_last_command(), {"result": "invalid-state"})
-        (self.cs.CONTROL_DIR / "last-command.json").write_text('{"result": "started"}', encoding="utf-8")
-        self.assertEqual(self.cs.load_last_command(), {"result": "started"})
+        self.assertIsNone(self.cs.load_last_command(self.program))
+        (self.program.control_dir / "last-command.json").write_text("{", encoding="utf-8")
+        self.assertEqual(self.cs.load_last_command(self.program), {"result": "invalid-state"})
+        (self.program.control_dir / "last-command.json").write_text('{"result": "started"}', encoding="utf-8")
+        self.assertEqual(self.cs.load_last_command(self.program), {"result": "started"})
 
     def test_idempotency_records_are_addressed_by_key_digest_only(self) -> None:
         digest = hashlib.sha256(b"key-1").hexdigest()
-        self.assertEqual(self.cs.command_record_path("key-1"), self.cs.CONTROL_DIR / "commands" / f"{digest}.json")
-        self.assertEqual(self.cs.destination_record_path("key-1"), self.cs.CONTROL_DIR / "destination-commands" / f"{digest}.json")
+        self.assertEqual(self.cs.command_record_path(self.program, "key-1"), self.program.control_dir / "commands" / f"{digest}.json")
+        self.assertEqual(self.cs.destination_record_path(self.program, "key-1"), self.program.control_dir / "destination-commands" / f"{digest}.json")
 
     def test_destination_inventory_ignores_a_corrupt_count(self) -> None:
         self.write_state("dest.count", "many")
-        self.assertEqual(self.cs.destination_state(), [])
+        self.assertEqual(self.cs.destination_state(self.program), [])
         self.write_destinations("relaying", "idle", ffmpeg_pid=str(os.getpid()))
-        inventory = self.cs.destination_state()
+        inventory = self.cs.destination_state(self.program)
         self.assertEqual([item["id"] for item in inventory], ["slot-1", "slot-2"])
         self.assertTrue(all(item["supervisorHealthy"] and item["publisherProcessHealthy"] for item in inventory))
         (self.state / "dest-1.id").unlink()
-        self.assertIsNone(self.cs.destination_state()[0]["id"])
+        self.assertIsNone(self.cs.destination_state(self.program)[0]["id"])
 
 
 class StateMachineTest(ControlServerCase):
@@ -288,17 +293,17 @@ class StateMachineTest(ControlServerCase):
 
     def observe(self, requested: str, *modes: str, connected: bool = False, seen: bool = False,
                 wrapper_pid: str | None = None, ffmpeg_pid: str | None = None) -> dict:
-        (self.cs.CONTROL_DIR / "requested.state").write_text(f"{requested}\n", encoding="utf-8")
+        (self.program.control_dir / "requested.state").write_text(f"{requested}\n", encoding="utf-8")
         if modes:
             self.write_destinations(*modes, wrapper_pid=wrapper_pid, ffmpeg_pid=ffmpeg_pid)
         for name, present in (("publisher", connected), ("publisher.seen", seen)):
-            marker = self.state / "hooks" / name
+            marker = self.state / name
             if present:
                 marker.write_text("1\n", encoding="utf-8")
-        return self.cs.current_state()
+        return self.cs.current_state(self.program)
 
     def test_stopped_sessions_are_idle_until_every_output_is_quiet(self) -> None:
-        self.assertEqual(self.cs.requested_state(), "stopped")
+        self.assertEqual(self.cs.requested_state(self.program), "stopped")
         quiet = self.observe("stopped")
         self.assertEqual((quiet["mode"], quiet["actualState"]), ("idle", "stopped"))
         busy = self.observe("stopped", "relaying")
@@ -354,16 +359,16 @@ class StateMachineTest(ControlServerCase):
         for requested, modes, flags, on_air, mode in cases:
             with self.subTest(requested=requested, modes=modes, flags=flags):
                 for name in ("publisher", "publisher.seen"):
-                    (self.state / "hooks" / name).unlink(missing_ok=True)
+                    (self.state / name).unlink(missing_ok=True)
                 self.write_state("dest.count", "0")
                 self.observe(requested, *modes, **flags)
-                state = self.cs.on_air_state()
+                state = self.cs.on_air_state(self.program)
                 self.assertEqual((state["onAir"], state["safeToReplace"], state["mode"]), (on_air, not on_air, mode))
 
     def test_public_state_reports_filler_preparation_and_configuration(self) -> None:
         self.prepare_version("v1")
         self.write_state("control/active-filler.version", "v1")
-        (self.cs.CONTROL_DIR / "last-preparation.json").write_text(json.dumps({"version": "v1", "status": "ready"}), encoding="utf-8")
+        (self.program.control_dir / "last-preparation.json").write_text(json.dumps({"version": "v1", "status": "ready"}), encoding="utf-8")
         state = self.observe("started", "waiting")
         self.assertEqual(state["filler"]["version"], "v1")
         self.assertEqual(state["lastPreparation"], {"version": "v1", "status": "ready"})
@@ -431,16 +436,16 @@ class AuthenticationAndRoutingTest(ControlServerCase):
 class MetricsEndpointTest(ControlServerCase):
     def test_metrics_include_filler_inventory_and_destination_outcomes(self) -> None:
         self.prepare_version("v1")
-        (self.cs.FILLER_STORE.program_root / ".hidden").mkdir()
-        (self.cs.FILLER_STORE.program_root / "unprepared").mkdir()
-        (self.cs.FILLER_STORE.program_root / "stray-file").write_text("x", encoding="utf-8")
+        (self.program.filler.program_root / ".hidden").mkdir()
+        (self.program.filler.program_root / "unprepared").mkdir()
+        (self.program.filler.program_root / "stray-file").write_text("x", encoding="utf-8")
         self.write_state("control/active-filler.version", "v1")
         status, payload, response = self.call("GET", "/metrics")
         self.assertEqual(status, 200)
         samples = parse_exposition(payload["text"])
         values = {(name, tuple(sorted(labels.items()))): value for name, labels, value in samples}
-        self.assertEqual(values[("croccante_filler_prepared_versions", ())], 1.0)
-        self.assertEqual(values[("croccante_filler_active_version", ())], 1.0)
+        self.assertEqual(values[("croccante_filler_prepared_versions", (("program", PROGRAM),))], 1.0)
+        self.assertEqual(values[("croccante_filler_active_version", (("program", PROGRAM),))], 1.0)
         for outcome in ("success", "failure", "conflict"):
             self.assertIn(("croccante_filler_preparation_total", (("outcome", outcome),)), values)
         for outcome in ("success", "invalid", "unavailable", "conflict"):
@@ -450,7 +455,7 @@ class MetricsEndpointTest(ControlServerCase):
 
     def test_inactive_filler_reports_zero(self) -> None:
         samples = parse_exposition(self.call("GET", "/metrics")[1]["text"])
-        self.assertIn(("croccante_filler_active_version", {}, 0.0), samples)
+        self.assertIn(("croccante_filler_active_version", {"program": PROGRAM}, 0.0), samples)
 
     def test_collector_failure_is_a_bounded_server_error(self) -> None:
         with patch.object(relay_metrics, "collect", side_effect=RuntimeError("private detail")):
@@ -510,7 +515,7 @@ class FillerRoutesTest(ControlServerCase):
         self.assertEqual(status, 200, payload)
         self.assertTrue(payload["ready"])
         self.assertNotIn("downloadUrl", json.dumps(payload))
-        last = json.loads((self.cs.CONTROL_DIR / "last-preparation.json").read_text())
+        last = json.loads((self.program.control_dir / "last-preparation.json").read_text())
         self.assertEqual(last["status"], "ready")
         status, state, _ = self.call("GET", f"/v1/programs/{PROGRAM}/fillers/v1")
         self.assertEqual((status, state["ready"]), (200, True))
@@ -528,7 +533,7 @@ class FillerRoutesTest(ControlServerCase):
         status, payload = self.put_filler("v2", bad, headers={"Idempotency-Key": "bad"})
         self.assertEqual((status, payload["reason"]), (422, "invalid-source"))
         self.assertEqual(self.cs.METRICS["failure"], 1)
-        last = json.loads((self.cs.CONTROL_DIR / "last-preparation.json").read_text())
+        last = json.loads((self.program.control_dir / "last-preparation.json").read_text())
         self.assertEqual((last["status"], last["reason"]), ("failed", "invalid-source"))
 
     def test_malformed_requests_are_rejected_before_any_work(self) -> None:
@@ -547,7 +552,7 @@ class FillerRoutesTest(ControlServerCase):
             with self.subTest(case=name):
                 status, payload = self.put_filler("v1", raw=raw)
                 self.assertEqual((status, payload), (400, {"error": "invalid preparation request"}))
-        self.assertFalse((self.cs.CONTROL_DIR / "last-preparation.json").exists())
+        self.assertFalse((self.program.control_dir / "last-preparation.json").exists())
 
     def test_version_segments_must_be_a_single_nonempty_component(self) -> None:
         self.assertEqual(self.put_filler("", self.filler_request())[0], 404)
@@ -585,7 +590,7 @@ class DestinationRoutesTest(ControlServerCase):
         other = {"version": "destinations-v1", "destinations": [{"id": "sink-a", "secretId": "secret-b", "versionId": "version-b"}]}
         status, payload = self.put_destinations(body={"commandId": "validate-1", **other})
         self.assertEqual((status, payload["error"]), (409, "idempotency key was reused for another configuration"))
-        self.cs.destination_record_path("validate-1").write_text("{", encoding="utf-8")
+        self.cs.destination_record_path(self.program, "validate-1").write_text("{", encoding="utf-8")
         self.assertEqual(self.put_destinations(body=self.configuration())[0], 409)
         self.assertEqual(self.cs.DESTINATION_METRICS["conflict"], 2)
 
@@ -679,12 +684,12 @@ class StartStopTest(ControlServerCase):
 
     def test_start_records_a_publisher_that_connected_while_stopped(self) -> None:
         self.prepare_version("v1")
-        (self.state / "hooks" / "publisher").write_text("1\n")
-        (self.state / "hooks" / "publisher.seen").write_text("stale\n")
+        (self.state / "publisher").write_text("1\n")
+        (self.state / "publisher.seen").write_text("stale\n")
         self.assertEqual(self.start()[0], 200)
-        self.assertNotEqual((self.state / "hooks" / "publisher.seen").read_text().strip(), "stale")
+        self.assertNotEqual((self.state / "publisher.seen").read_text().strip(), "stale")
         stopped = self.stop()[1]
-        self.assertFalse((self.state / "hooks" / "publisher.seen").exists())
+        self.assertFalse((self.state / "publisher.seen").exists())
         self.assertTrue(stopped["publisherConnected"])
 
     def test_commands_are_idempotent_and_keys_cannot_change_meaning(self) -> None:
@@ -723,7 +728,7 @@ class StartStopTest(ControlServerCase):
             with self.subTest(key=key):
                 status, payload = self.start(key=key, sequence=sequence, **options)
                 self.assertEqual((status, payload["error"]), (409, "active session is bound to another immutable configuration"))
-        self.cs.DESTINATION_RUNTIME.active = None
+        self.program.destinations.active = None
         status, payload = self.start(key="no-runtime", sequence=5)
         self.assertEqual((status, payload["error"]), (409, "active session is bound to another immutable configuration"))
 
@@ -732,7 +737,7 @@ class StartStopTest(ControlServerCase):
             with self.subTest(version=version):
                 status, payload = self.start(key=f"start-{version}", version=version)
                 self.assertEqual((status, payload["error"]), (409, "requested filler version is not prepared"))
-        self.assertEqual(self.cs.requested_state(), "stopped")
+        self.assertEqual(self.cs.requested_state(self.program), "stopped")
 
     def test_duplicate_stop_is_harmless(self) -> None:
         status, payload = self.stop()
@@ -776,7 +781,7 @@ class StartStopTest(ControlServerCase):
             status, payload = self.start()
         self.assertEqual((status, payload["error"]), (503, "runtime_activation_failed"))
         self.assertEqual(runtime.calls, ["activate", "deactivate"])
-        self.assertEqual(self.cs.requested_state(), "stopped")
+        self.assertEqual(self.cs.requested_state(self.program), "stopped")
 
     def test_stop_waits_for_supervisors_to_quiesce(self) -> None:
         self.prepare_version("v1")
@@ -805,7 +810,7 @@ class StartStopTest(ControlServerCase):
         self.write_destinations("relaying")
         clock = iter([0.0, 1.0, 100.0])
         with patch.object(self.cs.time, "monotonic", lambda: next(clock)), patch.object(self.cs.time, "sleep"):
-            status, payload = self.cs.apply_command("stop", "stop-late", 2, None, None)
+            status, payload = self.cs.apply_command(self.program, "stop", "stop-late", 2, None, None)
         self.assertEqual(status, 200)
         self.assertEqual(payload["actualState"], "stopping")
 
@@ -826,7 +831,7 @@ class StartStopTest(ControlServerCase):
         self.assertTrue(replay["commandResult"]["duplicate"])
 
     def test_start_without_a_destination_selection_is_refused(self) -> None:
-        status, payload = self.cs.apply_command("start", "k", 1, "v1", None)
+        status, payload = self.cs.apply_command(self.program, "start", "k", 1, "v1", None)
         self.assertEqual((status, payload["error"]), (400, "a bounded destination selection is required"))
 
 
@@ -855,7 +860,7 @@ class CommandValidationTest(ControlServerCase):
         for name, (kwargs, message) in cases.items():
             with self.subTest(case=name):
                 self.assertEqual(self.post(**kwargs), (400, {"error": message}))
-        self.assertEqual(self.cs.requested_state(), "stopped")
+        self.assertEqual(self.cs.requested_state(self.program), "stopped")
         self.assertEqual(self.cs.DESTINATION_METRICS["invalid"], 2)
 
     def test_stop_needs_no_body(self) -> None:
@@ -875,8 +880,8 @@ class RealRuntimeWiringTest(ControlServerCase):
         status, payload = self.start(selection=selection)
         self.assertEqual(status, 200, payload)
         self.assertEqual([item["supervisorHealthy"] for item in payload["destinations"]], [True, True])
-        self.assertEqual(self.cs.DESTINATION_RUNTIME.public_ids(), ["sink-a", "sink-b"])
-        processes = list(self.cs.DESTINATION_RUNTIME.processes)
+        self.assertEqual(self.program.destinations.public_ids(), ["sink-a", "sink-b"])
+        processes = list(self.program.destinations.processes)
         self.assertEqual(self.stop()[1]["actualState"], "stopped")
         self.assertTrue(all(process.poll() is not None for process in processes))
 
@@ -927,7 +932,7 @@ class AsAiredCaptureWiringTest(ControlServerCase):
     def setUp(self) -> None:
         super().setUp()
         self.capture = FakeCapture()
-        self.cs.CAPTURE = self.capture
+        self.program.capture = self.capture
 
     def calls(self, name: str) -> list[dict]:
         return [arguments for call, arguments in self.capture.calls if call == name]
@@ -967,46 +972,46 @@ class AsAiredCaptureWiringTest(ControlServerCase):
     def test_a_raising_recorder_does_not_fail_start_or_stop(self) -> None:
         self.prepare_version("v1")
         real = CaptureRuntimeForTest(self.root / "as-aired")
-        self.cs.CAPTURE = real
+        self.program.capture = real
         with patch.object(real, "start", side_effect=OSError("disk gone")):
             self.assertEqual(self.start()[0], 200)
             self.assertEqual(self.stop()[0], 200)
         self.assertGreaterEqual(real.snapshot()["recorder_failures"], 1)
 
-    def _tick(self, *, mode: str, destinations: list[str], stream: str = "program", version: str = "v1") -> dict:
+    def _tick(self, *, mode: str, destinations: list[str], stream: str = "ingest", version: str = "v1") -> dict:
         state = {"mode": mode, "destinations": [{"mode": item} for item in destinations]}
         if stream:
-            self.write_state("hooks/publisher", stream)
+            self.write_state("publisher", stream)
         if version:
             self.write_state("control/active-filler.version", version)
         with patch.object(self.cs, "current_state", return_value=state):
-            self.cs.capture_tick()
+            self.cs.capture_tick(self.program)
         return self.calls("tick")[-1]
 
     def test_live_mode_captures_the_local_rtmp_input_of_the_publisher(self) -> None:
         tick = self._tick(mode="live", destinations=["relaying", "backoff"])
-        self.assertEqual(tick["live_source"], "rtmp://127.0.0.1:1935/live/program")
+        self.assertEqual(tick["live_source"], f"rtmp://127.0.0.1:1935/ingest/{PROGRAM}")
         self.assertIsNone(tick["filler_source"])
         self.assertEqual(tick["destinations"], ["relaying", "backoff"])
 
     def test_filler_mode_captures_the_active_filler_asset_as_a_local_file(self) -> None:
         tick = self._tick(mode="filler", destinations=["filler"])
         self.assertIsNone(tick["live_source"])
-        self.assertEqual(tick["filler_source"], str(self.cs.FILLER_STORE.version_dir("v1") / "filler.flv"))
+        self.assertEqual(tick["filler_source"], str(self.program.filler.version_dir("v1") / "filler.flv"))
 
     def test_no_source_while_waiting_stopped_or_without_a_publisher_or_filler(self) -> None:
         for mode in ("waiting-for-publisher", "idle", "failed"):
             with self.subTest(mode=mode):
                 tick = self._tick(mode=mode, destinations=["waiting"])
                 self.assertEqual((tick["live_source"], tick["filler_source"]), (None, None))
-        (self.state / "hooks" / "publisher").unlink()
+        (self.state / "publisher").unlink()
         self.assertIsNone(self._tick(mode="live", destinations=["relaying"], stream="")["live_source"])
-        (self.cs.CONTROL_DIR / "active-filler.version").unlink()
+        (self.program.control_dir / "active-filler.version").unlink()
         self.assertIsNone(self._tick(mode="filler", destinations=["filler"], version="")["filler_source"])
 
     def test_a_fault_reading_the_relay_state_is_counted_not_raised(self) -> None:
         with patch.object(self.cs, "current_state", side_effect=OSError("state unreadable")):
-            self.cs.capture_tick()
+            self.cs.capture_tick(self.program)
         self.assertEqual(self.capture.faults, 1)
 
     def test_the_capture_loop_ticks_every_interval(self) -> None:
@@ -1026,11 +1031,11 @@ class AsAiredCaptureWiringTest(ControlServerCase):
     def test_metrics_expose_the_bounded_capture_state_and_counts(self) -> None:
         samples = parse_exposition(self.call("GET", "/metrics")[1]["text"])
         values = {(name, tuple(sorted(labels.items()))): value for name, labels, value in samples}
-        self.assertEqual(values[("croccante_as_aired_capture_state", (("state", "recording"),))], 1.0)
-        self.assertEqual(values[("croccante_as_aired_capture_state", (("state", "complete"),))], 0.0)
-        self.assertEqual(values[("croccante_as_aired_capture_segments", ())], 3.0)
-        self.assertEqual(values[("croccante_as_aired_capture_bytes", ())], 1234.0)
-        self.assertEqual(values[("croccante_as_aired_capture_recorder_failures_total", ())], 0.0)
+        self.assertEqual(values[("croccante_as_aired_capture_state", (("program", PROGRAM), ("state", "recording")))], 1.0)
+        self.assertEqual(values[("croccante_as_aired_capture_state", (("program", PROGRAM), ("state", "complete")))], 0.0)
+        self.assertEqual(values[("croccante_as_aired_capture_segments", (("program", PROGRAM),))], 3.0)
+        self.assertEqual(values[("croccante_as_aired_capture_bytes", (("program", PROGRAM),))], 1234.0)
+        self.assertEqual(values[("croccante_as_aired_capture_recorder_failures_total", (("program", PROGRAM),))], 0.0)
         states = {dict(labels)["state"] for name, labels in values if name == "croccante_as_aired_capture_state"}
         self.assertEqual(states, set(relay_metrics.CAPTURE_STATES))
 
@@ -1043,7 +1048,6 @@ class ProcessEntryPointTest(unittest.TestCase):
         token = self.root / "token"
         token.write_text("t\n", encoding="utf-8")
         self.environment = {
-            "PROGRAM_ID": PROGRAM,
             "STATE_DIR": str(self.root / "state"),
             "CROCCANTE_STATE_DIR": str(self.root / "persistent-state"),
             "FILLER_STORE_DIR": str(self.root / "fillers"),
@@ -1074,14 +1078,14 @@ class ProcessEntryPointTest(unittest.TestCase):
         module = load_server(self.environment)
         module.ThreadingHTTPServer = self.server_class
         runtime = RecordingRuntime()
-        module.DESTINATION_RUNTIME = runtime
+        module.REGISTRY.create(PROGRAM).destinations = runtime
         module.main()
-        control = Path(self.environment["STATE_DIR"]) / "control"
+        control = Path(self.environment["STATE_DIR"]) / "programs" / PROGRAM / "control"
         self.assertEqual((control / "requested.state").read_text().strip(), "stopped")
         self.assertTrue((control / "commands").is_dir() and (control / "destination-commands").is_dir())
         server = self.server_class.instances[-1]
         self.assertEqual((server.address, server.handler, server.served), (("127.0.0.1", 18081), module.Handler, True))
-        self.assertIn(f"listening on 127.0.0.1:18081 for program={PROGRAM}", self.output.getvalue())
+        self.assertIn("listening on 127.0.0.1:18081 maximum_programs=16", self.output.getvalue())
         self.assertEqual(set(self.handlers), {signal.SIGTERM, signal.SIGINT})
         for number in (signal.SIGTERM, signal.SIGINT):
             with self.subTest(signal=number), self.assertRaises(SystemExit) as raised:
@@ -1092,9 +1096,10 @@ class ProcessEntryPointTest(unittest.TestCase):
     def test_main_starts_the_capture_loop_and_closing_waits_for_the_capture(self) -> None:
         module = load_server(self.environment)
         module.ThreadingHTTPServer = self.server_class
-        module.DESTINATION_RUNTIME = RecordingRuntime()
+        program = module.REGISTRY.create(PROGRAM)
+        program.destinations = RecordingRuntime()
         capture = FakeCapture()
-        module.CAPTURE = capture
+        program.capture = capture
         started: list[str] = []
         module.run_capture = lambda: started.append("loop")
         module.main()
@@ -1107,13 +1112,12 @@ class ProcessEntryPointTest(unittest.TestCase):
             self.handlers[signal.SIGTERM](signal.SIGTERM, None)
         self.assertEqual([call for call, _ in capture.calls], ["stop", "wait"])
 
-    def test_main_preserves_an_existing_requested_state(self) -> None:
+    def test_creating_a_program_preserves_an_existing_requested_state(self) -> None:
         module = load_server(self.environment)
-        module.ThreadingHTTPServer = self.server_class
-        control = Path(self.environment["STATE_DIR"]) / "control"
+        control = Path(self.environment["STATE_DIR"]) / "programs" / PROGRAM / "control"
         control.mkdir(parents=True)
         (control / "requested.state").write_text("started\n", encoding="utf-8")
-        module.main()
+        module.REGISTRY.create(PROGRAM)
         self.assertEqual((control / "requested.state").read_text().strip(), "started")
 
     def test_running_the_file_as_a_script_starts_the_server(self) -> None:
@@ -1125,6 +1129,217 @@ class ProcessEntryPointTest(unittest.TestCase):
     def test_importing_the_module_does_not_start_a_server(self) -> None:
         load_server(self.environment)
         self.assertEqual(self.server_class.instances, [])
+
+
+def _bare_handler(control, method: str, path: str, client: str, body: bytes):
+    """A Handler driven without a socket, so the peer address can be chosen."""
+    handler = control.Handler.__new__(control.Handler)
+    handler.command, handler.path = method, path
+    handler.client_address = (client, 40000)
+    handler.headers = {"Content-Length": str(len(body)), "Content-Type": "application/x-www-form-urlencoded"}
+    handler.rfile, handler.wfile = io.BytesIO(body), io.BytesIO()
+    handler.status = None
+
+    def send_response(code: int, message: str | None = None) -> None:
+        handler.status = code
+
+    handler.send_response = send_response
+    handler.send_header = lambda *_args: None
+    handler.end_headers = lambda: None
+    return handler
+
+
+class PublishAuthTest(ControlServerCase):
+    """nginx-rtmp's on_publish and on_publish_done callbacks, served on loopback."""
+
+    FORM = "application/x-www-form-urlencoded"
+
+    def publish_auth(self, name: str, application: str = "ingest", token: str | None = None) -> int:
+        fields = {"name": name, "app": application}
+        if token is not None:
+            fields["token"] = token
+        status, _payload, _ = self.call(
+            "POST", "/internal/publish-auth", raw=urlencode(fields).encode(), token=None,
+            headers={"Content-Type": self.FORM},
+        )
+        return status
+
+    def publish_done(self, name: str, application: str = "ingest") -> int:
+        status, _payload, _ = self.call(
+            "POST", "/internal/publish-done", raw=urlencode({"name": name, "app": application}).encode(), token=None,
+            headers={"Content-Type": self.FORM},
+        )
+        return status
+
+    def second_program(self) -> None:
+        """Make program-b a known program, as a first authenticated PUT would."""
+        self.cs.REGISTRY.create("program-b")
+
+    def test_the_program_token_admits_a_publisher_and_records_it(self) -> None:
+        self.assertEqual(self.publish_auth("program-a", "ingest", PUBLISH_TOKENS["program-a"]), 200)
+        self.assertEqual((self.state / "publisher").read_text().strip(), "ingest")
+        self.assertTrue((self.state / "publisher.seen").exists())
+        self.assertEqual(read_counter(self.state / "metrics" / "hooks" / "publisher-connect.total"), 1)
+        self.assertEqual(self.cs.PUBLISH_METRICS["accepted"], 1)
+
+    def test_the_live_alias_is_admitted_on_the_same_rules(self) -> None:
+        self.assertEqual(self.publish_auth("program-a", "live", PUBLISH_TOKENS["program-a"]), 200)
+        self.assertEqual((self.state / "publisher").read_text().strip(), "live")
+
+    def test_a_wrong_missing_or_foreign_token_is_refused_with_403(self) -> None:
+        self.second_program()
+        for token in ("private-wrong-token", None, PUBLISH_TOKENS["program-b"]):
+            with self.subTest(token=token):
+                self.assertEqual(self.publish_auth("program-a", "ingest", token), 403)
+                self.assertFalse((self.state / "publisher").exists())
+        self.assertEqual(self.cs.PUBLISH_METRICS["refused"], 3)
+        self.assertNotIn("private-wrong-token", self.output.getvalue())
+
+    def test_an_unknown_program_is_refused_even_with_some_token(self) -> None:
+        self.assertEqual(self.publish_auth("program-zz", "ingest", PUBLISH_TOKENS["program-a"]), 403)
+        self.assertFalse((self.state_root / "programs" / "program-zz").exists())
+
+    def test_an_application_other_than_ingest_or_live_is_refused(self) -> None:
+        self.assertEqual(self.publish_auth("program-a", "other", PUBLISH_TOKENS["program-a"]), 403)
+        self.assertFalse((self.state / "publisher").exists())
+
+    def test_a_refused_publisher_never_reaches_the_secret_store_for_an_unknown_program(self) -> None:
+        with patch.object(self.cs, "destination_provider", side_effect=AssertionError("must not look up a token")):
+            self.assertEqual(self.publish_auth("program-zz", "ingest", "anything"), 403)
+
+    def test_publish_done_clears_only_the_program_and_application_it_names(self) -> None:
+        self.second_program()
+        self.assertEqual(self.publish_auth("program-a", "ingest", PUBLISH_TOKENS["program-a"]), 200)
+        other = self.cs.REGISTRY.get("program-b")
+        self.assertEqual(self.publish_auth("program-b", "ingest", PUBLISH_TOKENS["program-b"]), 200)
+
+        self.assertEqual(self.publish_done("program-a", "live"), 200)
+        self.assertTrue((self.state / "publisher").exists())
+        self.assertEqual(self.publish_done("program-a", "ingest"), 200)
+        self.assertFalse((self.state / "publisher").exists())
+        self.assertEqual(read_text_of(other.publisher_file), "ingest")
+        self.assertEqual(self.cs.PUBLISH_METRICS["ended"], 2)
+
+    def test_admitting_or_releasing_a_program_that_does_not_exist_changes_nothing(self) -> None:
+        self.cs.admit_publisher("program-zz", "ingest")
+        self.cs.release_publisher("program-zz", "ingest")
+        self.assertFalse((self.state_root / "programs" / "program-zz").exists())
+
+    def test_a_missing_malformed_or_oversized_form_is_refused(self) -> None:
+        for length in ("0", "not-a-number", str(self.cs.PUBLISH_FORM_LIMIT + 1)):
+            for path, expected in (("/internal/publish-auth", 403), ("/internal/publish-done", 400)):
+                with self.subTest(length=length, path=path):
+                    handler = _bare_handler(self.cs, "POST", path, "127.0.0.1", b"name=program-a&app=ingest")
+                    handler.headers["Content-Length"] = length
+                    handler.do_POST()
+                    self.assertEqual(handler.status, expected)
+        self.assertFalse((self.state / "publisher").exists())
+
+    def test_a_form_that_is_not_utf8_is_refused_without_a_token(self) -> None:
+        handler = _bare_handler(self.cs, "POST", "/internal/publish-auth", "127.0.0.1", b"name=\xff\xfe")
+        handler.do_POST()
+        self.assertEqual(handler.status, 403)
+
+    def test_callbacks_are_served_only_to_loopback_clients(self) -> None:
+        handler = _bare_handler(self.cs, "POST", "/internal/publish-auth", "203.0.113.9",
+                                urlencode({"name": "program-a", "app": "ingest", "token": PUBLISH_TOKENS["program-a"]}).encode())
+        handler.do_POST()
+        self.assertEqual(handler.status, 404)
+        self.assertFalse((self.state / "publisher").exists())
+
+
+def read_counter(path: Path) -> int:
+    return int(path.read_text().strip())
+
+
+def read_text_of(path: Path) -> str:
+    return path.read_text().strip() if path.exists() else ""
+
+
+class ProgramRoutesTest(ControlServerCase):
+    def destinations_put(self, program: str, key: str = "create-1", body: object | None = None) -> tuple[int, dict]:
+        body = body if body is not None else {"commandId": key, **SELECTION}
+        status, payload, _ = self.call(
+            "PUT", f"/v1/programs/{program}/destinations/destinations-v1", body=body,
+            headers={"Idempotency-Key": key},
+        )
+        return status, payload
+
+    def test_the_first_authenticated_put_creates_a_program_and_listing_reports_it(self) -> None:
+        self.assertIsNone(self.cs.REGISTRY.get("program-new"))
+        status, payload = self.destinations_put("program-new")
+        self.assertEqual(status, 200, payload)
+        self.assertTrue((self.state_root / "programs" / "program-new" / "control").is_dir())
+        status, listing, _ = self.call("GET", "/v1/programs")
+        self.assertEqual(status, 200)
+        self.assertEqual(listing["maximumPrograms"], 16)
+        names = [item["programId"] for item in listing["programs"]]
+        self.assertEqual(names, sorted([PROGRAM, "program-new"]))
+        for item in listing["programs"]:
+            self.assertEqual(item["requestedState"], "stopped")
+            self.assertIn("onAir", item)
+
+    def test_a_rejected_put_creates_nothing(self) -> None:
+        status, _payload = self.destinations_put("program-rejected", body={"commandId": "wrong", **SELECTION})
+        self.assertEqual(status, 400)
+        self.assertIsNone(self.cs.REGISTRY.get("program-rejected"))
+        self.assertFalse((self.state_root / "programs" / "program-rejected").exists())
+
+    def test_the_seventeenth_program_is_refused_with_409_and_no_directory(self) -> None:
+        for number in range(2, 17):
+            self.cs.REGISTRY.create(f"program-{number:02d}")
+        self.assertEqual(len(self.cs.REGISTRY), 16)
+        status, payload = self.destinations_put("program-17")
+        self.assertEqual(status, 409)
+        self.assertEqual(payload, {"error": "program limit reached"})
+        self.assertFalse((self.state_root / "programs" / "program-17").exists())
+        self.assertEqual(len(self.cs.REGISTRY), 16)
+
+    def test_a_filler_put_for_a_new_program_is_refused_with_409_when_the_runtime_is_full(self) -> None:
+        for number in range(2, 17):
+            self.cs.REGISTRY.create(f"program-{number:02d}")
+        status, payload, _ = self.call(
+            "PUT", "/v1/programs/program-17/fillers/filler-v1",
+            body={"commandId": "fill-1"}, headers={"Idempotency-Key": "fill-1"},
+        )
+        self.assertEqual((status, payload), (409, {"error": "program limit reached"}))
+        self.assertFalse((self.state_root / "programs" / "program-17").exists())
+
+    def test_a_put_naming_an_invalid_program_identifier_is_not_found(self) -> None:
+        status, _payload, _ = self.call(
+            "PUT", "/v1/programs/-bad/destinations/destinations-v1",
+            body={"commandId": "k", **SELECTION}, headers={"Idempotency-Key": "k"},
+        )
+        self.assertEqual(status, 404)
+
+    def test_a_known_program_still_accepts_work_when_the_runtime_is_full(self) -> None:
+        for number in range(2, 17):
+            self.cs.REGISTRY.create(f"program-{number:02d}")
+        status, payload = self.destinations_put(PROGRAM)
+        self.assertEqual(status, 200, payload)
+
+    def test_unknown_programs_are_not_found_on_reads_and_lifecycle(self) -> None:
+        self.assertEqual(self.call("GET", "/v1/programs/program-zz/session")[0], 404)
+        self.assertEqual(self.call("GET", "/v1/programs/program-zz/on-air")[0], 404)
+        status, payload, _ = self.call(
+            "POST", "/v1/programs/program-zz/session/start",
+            headers={"Idempotency-Key": "k", "X-Command-Sequence": "1"}, body=SELECTION,
+        )
+        self.assertEqual(status, 404)
+        self.assertFalse((self.state_root / "programs" / "program-zz").exists())
+
+    def test_the_listing_requires_the_control_credential(self) -> None:
+        self.assertEqual(self.call("GET", "/v1/programs", token=None)[0], 401)
+
+    def test_metrics_label_series_by_program_and_never_by_url_or_key(self) -> None:
+        self.cs.REGISTRY.create("program-b")
+        samples = parse_exposition(self.call("GET", "/metrics")[1]["text"])
+        programs = {labels["program"] for _name, labels, _value in samples if "program" in labels}
+        self.assertEqual(programs, {PROGRAM, "program-b"})
+        for _name, labels, _value in samples:
+            for value in labels.values():
+                self.assertNotIn("://", value)
+                self.assertNotIn("fictional-key", value)
 
 
 if __name__ == "__main__":

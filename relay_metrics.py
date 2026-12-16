@@ -6,7 +6,10 @@ import math
 import os
 import re
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+
+from programs import valid_program_id
 
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/run/croccante"))
 BUILD_VERSION = os.environ.get("CROCCANTE_BUILD_VERSION", "development")
@@ -15,7 +18,12 @@ DESTINATION_STATES = frozenset(
     {"idle", "waiting", "relaying", "filler", "backoff", "unknown"}
 )
 CONTROL_METHODS = frozenset({"GET", "POST", "PUT"})
-CONTROL_ROUTES = frozenset({"metrics", "session", "on-air", "filler", "destinations", "start", "stop", "handover", "release", "unknown"})
+CONTROL_ROUTES = frozenset(
+    {
+        "metrics", "programs", "session", "on-air", "filler", "destinations", "start", "stop",
+        "handover", "release", "publish-auth", "publish-done", "unknown",
+    }
+)
 CONTROL_RESULTS = frozenset(
     {
         "success",
@@ -141,8 +149,61 @@ def _process_metrics(lines: list[str]) -> None:
     lines.append(_sample("croccante_process_open_fds", open_fds))
 
 
-def collect() -> str:
-    """Return the current Croccante state as Prometheus text format."""
+def discover_programs() -> list[tuple[str, Path]]:
+    """Program directories under the state root, by identifier. Only valid identifiers are read."""
+
+    root = STATE_DIR / "programs"
+    if not root.is_dir():
+        return []
+    return [(child.name, child) for child in sorted(root.iterdir()) if child.is_dir() and valid_program_id(child.name)]
+
+
+def _program_reading(directory: Path) -> dict[str, object]:
+    """One program's bounded state, read from its own directory only."""
+
+    metrics = directory / "metrics"
+    count = _read_nonnegative_int(directory / "dest.count")
+    slots = []
+    for index in range(1, count + 1):
+        slots.append(
+            {
+                "slot": _slot_label(index),
+                "state": _bounded(_read_text(directory / f"dest-{index}.state", "unknown"), DESTINATION_STATES),
+                "attempts": _read_nonnegative_int(metrics / f"dest-{index}.attempt.total"),
+                "retries": _read_nonnegative_int(metrics / f"dest-{index}.retry.total"),
+                "fillerActivations": _read_nonnegative_int(metrics / f"dest-{index}.filler-activation.total"),
+                "results": {
+                    result: _read_nonnegative_int(metrics / f"dest-{index}.result-{result}.total")
+                    for result in RESULT_NAMES
+                },
+                "backoff": _read_nonnegative_int(metrics / f"dest-{index}.backoff.seconds"),
+            }
+        )
+    return {
+        "requested": _bounded(
+            _read_text(directory / "control" / "requested.state", "unknown"),
+            frozenset({"started", "stopped", "unknown"}),
+        ),
+        "publisherConnected": int((directory / "publisher").exists()),
+        "publisherSeen": int((directory / "publisher.seen").exists()),
+        "connects": _read_nonnegative_int(metrics / "hooks" / "publisher-connect.total"),
+        "disconnects": _read_nonnegative_int(metrics / "hooks" / "publisher-disconnect.total"),
+        "configured": count,
+        "slots": slots,
+    }
+
+
+def collect(programs: Sequence[tuple[str, Path]] | None = None) -> str:
+    """Return the current Croccante state as Prometheus text format.
+
+    Every program series carries a ``program`` label whose value is the opaque
+    program identifier, bounded by CROCCANTE_MAX_PROGRAMS. With no explicit
+    list, the programs found under the state root are read.
+    """
+
+    if programs is None:
+        programs = discover_programs()
+    readings = [(program_id, _program_reading(directory)) for program_id, directory in programs]
 
     lines: list[str] = []
     version = BUILD_VERSION if VERSION_PATTERN.fullmatch(BUILD_VERSION) else "unknown"
@@ -152,163 +213,120 @@ def collect() -> str:
     )
     _process_metrics(lines)
 
-    requested = _bounded(
-        _read_text(STATE_DIR / "control" / "requested.state", "unknown"),
-        frozenset({"started", "stopped", "unknown"}),
-    )
     _metric(
         lines,
         "croccante_session_requested_state",
-        "Whether the bounded requested broadcast session state is active.",
+        "Whether the bounded requested broadcast session state is active, per program.",
         "gauge",
     )
-    lines.append(_sample("croccante_session_requested_state", 1, state=requested))
+    for program_id, reading in readings:
+        lines.append(_sample("croccante_session_requested_state", 1, program=program_id, state=str(reading["requested"])))
 
-    publisher_connected = int((STATE_DIR / "hooks" / "publisher").exists())
-    publisher_seen = int((STATE_DIR / "hooks" / "publisher.seen").exists())
     _metric(
         lines,
         "croccante_ingest_publisher_connected",
-        "Whether nginx has signalled a currently connected publisher.",
+        "Whether the runtime has admitted a currently connected publisher, per program.",
         "gauge",
     )
-    lines.append(_sample("croccante_ingest_publisher_connected", publisher_connected))
+    for program_id, reading in readings:
+        lines.append(_sample("croccante_ingest_publisher_connected", int(reading["publisherConnected"]), program=program_id))
     _metric(
         lines,
         "croccante_ingest_publisher_seen",
-        "Whether the active session has carried publisher media.",
+        "Whether the active session has carried publisher media, per program.",
         "gauge",
     )
-    lines.append(_sample("croccante_ingest_publisher_seen", publisher_seen))
-    for event in ("connect", "disconnect"):
-        metric_name = "croccante_ingest_publisher_events_total"
-        if event == "connect":
-            _metric(
-                lines,
-                metric_name,
-                "Total bounded publisher lifecycle events.",
-                "counter",
-            )
-        value = _read_nonnegative_int(
-            STATE_DIR / "metrics" / "hooks" / f"publisher-{event}.total"
-        )
-        lines.append(_sample(metric_name, value, event=event))
+    for program_id, reading in readings:
+        lines.append(_sample("croccante_ingest_publisher_seen", int(reading["publisherSeen"]), program=program_id))
+    _metric(lines, "croccante_ingest_publisher_events_total", "Total bounded publisher lifecycle events, per program.", "counter")
+    for program_id, reading in readings:
+        lines.append(_sample("croccante_ingest_publisher_events_total", int(reading["connects"]), program=program_id, event="connect"))
+        lines.append(_sample("croccante_ingest_publisher_events_total", int(reading["disconnects"]), program=program_id, event="disconnect"))
 
-    destination_count = _read_nonnegative_int(STATE_DIR / "dest.count")
-    state_counts: dict[tuple[str, str], int] = defaultdict(int)
-    active_count = 0
-    filler_count = 0
-    stalled_count = 0
-    for index in range(1, destination_count + 1):
-        state = _bounded(
-            _read_text(STATE_DIR / f"dest-{index}.state", "unknown"),
-            DESTINATION_STATES,
-        )
-        slot = _slot_label(index)
-        state_counts[(slot, state)] += 1
-        active_count += int(state in {"relaying", "filler"})
-        filler_count += int(state == "filler")
-        stalled_count += int(state == "backoff")
-
-    for name, help_text, value in (
+    for name, help_text, value_of in (
         (
             "croccante_relay_destinations_configured",
-            "Number of configured relay destinations.",
-            destination_count,
+            "Number of configured relay destinations, per program.",
+            lambda reading: reading["configured"],
         ),
         (
             "croccante_relay_destinations_active",
-            "Number of destinations currently relaying live or filler media.",
-            active_count,
+            "Number of destinations currently relaying live or filler media, per program.",
+            lambda reading: sum(slot["state"] in {"relaying", "filler"} for slot in reading["slots"]),
         ),
         (
             "croccante_filler_destinations_active",
-            "Number of destinations currently receiving filler media.",
-            filler_count,
+            "Number of destinations currently receiving filler media, per program.",
+            lambda reading: sum(slot["state"] == "filler" for slot in reading["slots"]),
         ),
         (
             "croccante_relay_destinations_stalled",
-            "Number of destinations currently in retry backoff.",
-            stalled_count,
+            "Number of destinations currently in retry backoff, per program.",
+            lambda reading: sum(slot["state"] == "backoff" for slot in reading["slots"]),
         ),
     ):
         _metric(lines, name, help_text, "gauge")
-        lines.append(_sample(name, value))
+        for program_id, reading in readings:
+            lines.append(_sample(name, int(value_of(reading)), program=program_id))
+
+    # Slots past SLOT_LABEL_LIMIT share the "overflow" label, so every series is
+    # aggregated per (program, slot): counters sum, the backoff gauge takes the max.
+    state_counts: dict[tuple[str, str, str], int] = defaultdict(int)
+    totals: dict[tuple[str, str, str], int] = defaultdict(int)
+    results: dict[tuple[str, str, str], int] = defaultdict(int)
+    backoffs: dict[tuple[str, str], int] = defaultdict(int)
+    for program_id, reading in readings:
+        for slot in reading["slots"]:
+            label = str(slot["slot"])
+            state_counts[(program_id, label, str(slot["state"]))] += 1
+            for key in ("attempts", "retries", "fillerActivations"):
+                totals[(key, program_id, label)] += int(slot[key])
+            for result in RESULT_NAMES:
+                results[(program_id, label, result)] += int(slot["results"][result])
+            backoffs[(program_id, label)] = max(backoffs[(program_id, label)], int(slot["backoff"]))
 
     _metric(
         lines,
         "croccante_relay_slot_state",
-        "Current bounded relay state count for a destination slot.",
+        "Current bounded relay state count for a destination slot, per program.",
         "gauge",
     )
-    for (slot, state), value in sorted(state_counts.items()):
+    for (program_id, label, state), value in sorted(state_counts.items()):
         lines.append(
-            _sample("croccante_relay_slot_state", value, slot=slot, state=state)
+            _sample("croccante_relay_slot_state", value, program=program_id, slot=label, state=state)
         )
 
-    for metric_name, help_text, suffix in (
-        (
-            "croccante_relay_attempts_total",
-            "Total relay or filler process attempts.",
-            "attempt.total",
-        ),
-        (
-            "croccante_relay_retries_total",
-            "Total relay retries after fast failures.",
-            "retry.total",
-        ),
+    for metric_name, help_text, key in (
+        ("croccante_relay_attempts_total", "Total relay or filler process attempts, per program and slot.", "attempts"),
+        ("croccante_relay_retries_total", "Total relay retries after fast failures, per program and slot.", "retries"),
         (
             "croccante_filler_activations_total",
-            "Total transitions into filler mode.",
-            "filler-activation.total",
+            "Total transitions into filler mode, per program and slot.",
+            "fillerActivations",
         ),
     ):
         _metric(lines, metric_name, help_text, "counter")
-        slot_values: dict[str, int] = defaultdict(int)
-        for index in range(1, destination_count + 1):
-            slot_values[_slot_label(index)] += _read_nonnegative_int(
-                STATE_DIR / "metrics" / f"dest-{index}.{suffix}"
-            )
-        for slot, value in sorted(slot_values.items()):
-            lines.append(_sample(metric_name, value, slot=slot))
+        for (metric_key, program_id, label), value in sorted(totals.items()):
+            if metric_key == key:
+                lines.append(_sample(metric_name, value, program=program_id, slot=label))
 
     _metric(
         lines,
         "croccante_relay_results_total",
-        "Total relay attempt results by bounded class.",
+        "Total relay attempt results by bounded class, per program and slot.",
         "counter",
     )
-    result_values: dict[tuple[str, str], int] = defaultdict(int)
-    for index in range(1, destination_count + 1):
-        for result in RESULT_NAMES:
-            result_values[(_slot_label(index), result)] += _read_nonnegative_int(
-                STATE_DIR / "metrics" / f"dest-{index}.result-{result}.total"
-            )
-    for (slot, result), value in sorted(result_values.items()):
-        lines.append(
-            _sample(
-                "croccante_relay_results_total",
-                value,
-                slot=slot,
-                result=result,
-            )
-        )
+    for (program_id, label, result), value in sorted(results.items()):
+        lines.append(_sample("croccante_relay_results_total", value, program=program_id, slot=label, result=result))
 
     _metric(
         lines,
         "croccante_relay_backoff_seconds",
-        "Current retry backoff delay for a destination slot.",
+        "Current retry backoff delay for a destination slot, per program.",
         "gauge",
     )
-    backoff_values: dict[str, int] = defaultdict(int)
-    for index in range(1, destination_count + 1):
-        value = _read_nonnegative_int(
-            STATE_DIR / "metrics" / f"dest-{index}.backoff.seconds"
-        )
-        slot = _slot_label(index)
-        backoff_values[slot] = max(backoff_values[slot], value)
-    for slot, value in sorted(backoff_values.items()):
-        lines.append(_sample("croccante_relay_backoff_seconds", value, slot=slot))
+    for (program_id, label), value in sorted(backoffs.items()):
+        lines.append(_sample("croccante_relay_backoff_seconds", value, program=program_id, slot=label))
 
     _metric(
         lines,
@@ -344,11 +362,9 @@ CAPTURE_STATES = frozenset(
 )
 
 
-def render_capture(snapshot: dict[str, int | str]) -> str:
-    """As-aired capture gauges from `CaptureRuntime.snapshot()`: a closed state set and counts only."""
+def _capture_lines(samples: Sequence[tuple[dict[str, str], Mapping[str, int | str]]]) -> str:
+    """As-aired capture gauges, one family each, for any number of labelled snapshots."""
 
-    state = str(snapshot.get("state", "unavailable"))
-    state = state if state in CAPTURE_STATES else "unavailable"
     lines: list[str] = []
     _metric(
         lines,
@@ -356,17 +372,41 @@ def render_capture(snapshot: dict[str, int | str]) -> str:
         "The as-aired capture session state (one of a closed set); unavailable when there is no session.",
         "gauge",
     )
-    for name in sorted(CAPTURE_STATES):
-        lines.append(_sample("croccante_as_aired_capture_state", int(name == state), state=name))
+    for labels, snapshot in samples:
+        state = str(snapshot.get("state", "unavailable"))
+        state = state if state in CAPTURE_STATES else "unavailable"
+        for name in sorted(CAPTURE_STATES):
+            lines.append(_sample("croccante_as_aired_capture_state", int(name == state), **labels, state=name))
     _metric(lines, "croccante_as_aired_capture_segments", "Verified segments in the current or last capture session.", "gauge")
-    lines.append(_sample("croccante_as_aired_capture_segments", max(0, int(snapshot.get("segments", 0)))))
+    for labels, snapshot in samples:
+        lines.append(_sample("croccante_as_aired_capture_segments", max(0, int(snapshot.get("segments", 0))), **labels))
     _metric(lines, "croccante_as_aired_capture_bytes", "Bytes of verified segments in the current or last capture session.", "gauge")
-    lines.append(_sample("croccante_as_aired_capture_bytes", max(0, int(snapshot.get("bytes", 0)))))
+    for labels, snapshot in samples:
+        lines.append(_sample("croccante_as_aired_capture_bytes", max(0, int(snapshot.get("bytes", 0))), **labels))
     _metric(
         lines,
         "croccante_as_aired_capture_recorder_failures_total",
         "Recorder faults absorbed without affecting delivery, since the process started.",
         "counter",
     )
-    lines.append(_sample("croccante_as_aired_capture_recorder_failures_total", max(0, int(snapshot.get("recorder_failures", 0)))))
+    for labels, snapshot in samples:
+        lines.append(
+            _sample(
+                "croccante_as_aired_capture_recorder_failures_total",
+                max(0, int(snapshot.get("recorder_failures", 0))),
+                **labels,
+            )
+        )
     return "\n".join(lines) + "\n"
+
+
+def render_capture(snapshot: Mapping[str, int | str]) -> str:
+    """As-aired capture gauges from `CaptureRuntime.snapshot()`: a closed state set and counts only."""
+
+    return _capture_lines([({}, snapshot)])
+
+
+def render_program_captures(items: Sequence[tuple[str, Mapping[str, int | str]]]) -> str:
+    """The same gauges for every program, labelled by program identifier."""
+
+    return _capture_lines([({"program": program_id}, snapshot) for program_id, snapshot in items])

@@ -33,7 +33,7 @@ with its own short-lived token and logs out again when the step ends.
 
 The deploy job also reads two repository **variables**, `PROGRAM_ID` and
 `AWS_REGION`, and fails before touching the running container if either is
-empty. All three secrets and both variables must exist before the first deploy.
+empty. The runtime itself no longer needs `PROGRAM_ID`; the deploy workflow still checks it until that workflow change lands separately. All three secrets and both variables must exist before the first deploy.
 A run that reports `missing server host` stopped before any host operation:
 the configuration is absent, nothing on the server changed.
 
@@ -94,7 +94,7 @@ credentials into it):
 6. Media continuity, which only a real authorized publisher and destination can
    prove: nginx `/stat` incoming bytes and each destination's
    `croccante_relay_slot_state` and outbound progress advancing through the
-   publisher hook. The smoke harness proves the mechanics, not this.
+   publisher callback. The smoke harness proves the mechanics, not this.
 
 Before a deploy, note the previous image so it can be restored:
 `docker inspect --format '{{.Config.Image}}' croccante` (tags are commit SHAs).
@@ -391,6 +391,11 @@ routed through the public front.
   answers `503`. Successor renderers must not open a destination until this order
   has completed, so two colours never hold the same destination key.
 
+With many programs in one runtime, `GET /internal/handover` names its program with
+`?program=<programId>` (it may be omitted while the runtime holds exactly one),
+`PUT /internal/handover` names it in the document's `programId`, and release names
+it in the path. Each operation touches only that program.
+
 Both routes require the control bearer token in `Authorization` and a second
 secret in the `X-Handover-Token` header. That second secret is read from the file
 named by `HANDOVER_TOKEN_FILE`. When the variable is unset or empty, the internal
@@ -405,6 +410,20 @@ with a backoff of 1 second or less. That contract belongs to the renderers
 themselves; Croccante does not reconnect on their behalf.
 
 Outcomes are counted in `croccante_handover_total` (see Prometheus metrics).
+
+## Publishing to a program
+
+Each program has its own stream name and publish token:
+
+- publish URL: `rtmp://<host>:1935/ingest/<programId>`, with the program's token
+  passed as the `token` argument;
+- token: the `token` field of the Secrets Manager secret
+  `croccante/programs/<programId>/publish-token` (stage `AWSCURRENT`);
+- limit: `CROCCANTE_MAX_PROGRAMS` (default 16). A program beyond the limit is
+  refused with `409`.
+
+The `live` application is an alias for one release. It accepts the same program
+and token, so an existing publisher keeps working until it moves to `ingest`.
 
 ## MCP endpoint settings
 
@@ -458,7 +477,7 @@ Prometheus counters do after process restarts.
 ## Diagnosing
 
 ```bash
-docker logs -f croccante          # supervisor + hook activity
+docker logs -f croccante          # supervisor + publish-callback activity
 docker inspect -f '{{.State.Health.Status}}' croccante
 docker exec croccante /usr/local/bin/healthcheck.sh    # explains WHY it is unhealthy
 ```
@@ -488,7 +507,7 @@ resolved hosts, URLs, secret references, or keys.
 | API returns `409` | The command sequence is stale or reordered. Read state and retry only the intended newer command with a higher sequence. |
 | One destination in `backoff`, others fine | Bad or revoked key, or that platform is refusing the connection. Verify the referenced secret version outside Croccante. |
 | All destinations `backoff` | Server lost egress, or the publisher is sending something no destination accepts. |
-| `nginx reports N publisher(s) but no publisher marker` | The `exec_publish` hook cannot reach its state directory. Check that `/run/croccante` is root-owned `0710` with group `nginx`, `/run/croccante/hooks` is nginx-writable, and the root-owned `control` subtree is not readable by nginx. |
+| `nginx reports N publisher(s) but M admitted` | A publish callback is failing, or nginx holds a publisher the control server refused. Check `docker logs` for `publish-auth` and the program's `publisher` marker. |
 | Relay retry alerts fire | Inspect `croccante_relay_slot_state`, retry/result totals, and current backoff, then verify the corresponding destination configuration locally. Metrics deliberately omit its URL and key. |
 | Relays time out with no data, `nclients` stays 0 | `worker_processes` is not 1. See architecture.md. |
 | Healthcheck fine, no bytes at the platform | Publisher connected but the destination silently drops it — verify the key. |
@@ -512,27 +531,18 @@ that a given platform accepts the stream.
 
 ### Smoke failure signature: publisher visible, destinations waiting
 
-If nginx's `/stat` response shows the publisher and incoming bytes advancing,
-but every destination remains `waiting`, the sink byte counts stay at zero,
-and `hooks/hooks.log` is empty, inspect the hook boundary before debugging
-ffmpeg or destination credentials:
+If nginx's `/stat` response shows a publisher with incoming bytes advancing, but the
+program's destinations stay `waiting`, check whether the control server admitted
+that publisher:
 
 ```bash
-docker exec croccante stat -c '%U:%G %a %n' \
-  /run/croccante /run/croccante/hooks \
-  /run/croccante/metrics /run/croccante/metrics/hooks
-docker exec --user nginx croccante sh -c '
-  test -x /run/croccante &&
-  test -w /run/croccante/hooks &&
-  test -w /run/croccante/metrics/hooks &&
-  ! test -r /run/croccante/control/requested.state
-'
+docker exec croccante sh -c 'ls /run/croccante/programs/*/publisher'
 ```
 
-The expected parent mode is root-owned `0710` with group `nginx`; only the two
-hook leaves are nginx-writable. A root-owned `0700` parent makes
-`exec_publish` fail silently even when the leaf ownership is correct. Do not
-make the control tree readable as a workaround.
+No marker means the publish was refused. Check that the publisher uses the
+`ingest` (or `live`) application, that the stream name is the program's ID, and
+that its token matches the program's `publish-token` secret. Do not widen the
+boundary as a workaround.
 
 ### Complete filler profile rollout
 

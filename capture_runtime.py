@@ -55,9 +55,11 @@ class CaptureRuntime:
         capture_class: Callable[..., Any] = AsAiredCapture,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         close_in_background: bool = True,
+        shared_root: Path | None = None,
         **capture_arguments: Any,
     ) -> None:
         self.root = root
+        self.shared_root = shared_root
         self._capture_class = capture_class
         self._clock = clock
         self._close_in_background = close_in_background
@@ -192,6 +194,7 @@ class CaptureRuntime:
                 "audio": audio,
             },
             root=self.root,
+            shared_root=self.shared_root,
         )
         self.root.mkdir(parents=True, exist_ok=True)
         self._capture = self._capture_class(

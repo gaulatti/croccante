@@ -83,14 +83,15 @@ def allowed() -> AuthorizeResult:
 def readers() -> Readers:
     return Readers(
         destinations=lambda: [{"index": 1, "id": "primary", "mode": "relaying", "supervisorHealthy": True, "publisherProcessHealthy": True}],
-        as_aired=lambda: {"state": "recording", "segments": 2, "bytes": 10, "recorder_failures": 0},
-        health=lambda: {
+        as_aired=lambda: {"program-a": {"state": "recording", "segments": 2, "bytes": 10, "recorder_failures": 0}},
+        health=lambda: {"programs": [{
+            "programId": "program-a",
             "requestedState": "started",
             "actualState": "started",
             "mode": "live",
             "publisherConnected": True,
             "destinations": [{"mode": "relaying"}],
-        },
+        }]},
     )
 
 
@@ -218,7 +219,7 @@ class EndpointTest(unittest.TestCase):
     def test_tools_call_returns_structured_and_text_content(self) -> None:
         result = self.rpc("tools/call", {"name": "get_health", "arguments": {}})["result"]
         self.assertFalse(result["isError"])
-        self.assertEqual(result["structuredContent"]["health"]["mode"], "live")
+        self.assertEqual(result["structuredContent"]["programs"][0]["health"]["mode"], "live")
         self.assertEqual(json.loads(result["content"][0]["text"]), result["structuredContent"])
 
     def test_tool_reader_fault_is_reported_as_an_error_result(self) -> None:

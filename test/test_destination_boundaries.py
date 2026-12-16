@@ -188,6 +188,21 @@ class AwsProviderTest(unittest.TestCase):
                 self.assertEqual(reason_of(self.provider(client).get, "secret-a", "version-a"), reason)
 
 
+    def test_current_reads_the_awscurrent_version_with_stable_failure_reasons(self) -> None:
+        client = FakeSecretsClient({"SecretString": json.dumps(SECRET)})
+        self.assertEqual(self.provider(client).current("secret-a"), SECRET)
+        self.assertEqual(client.requests, [{"SecretId": "secret-a", "VersionStage": "AWSCURRENT"}])
+        cases = {
+            "client-failure": ("secret_unavailable", FakeSecretsClient(failure=RuntimeError("denied"))),
+            "binary-secret": ("secret_version_mismatch", FakeSecretsClient({"SecretBinary": b"x"})),
+            "invalid-json": ("invalid_secret_payload", FakeSecretsClient({"SecretString": "{"})),
+            "not-an-object": ("invalid_secret_payload", FakeSecretsClient({"SecretString": "[]"})),
+        }
+        for name, (reason, failing) in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(reason_of(self.provider(failing).current, "secret-a"), reason)
+
+
 class FileProviderTest(unittest.TestCase):
     def test_rejects_unreadable_or_malformed_fixture_files(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -287,7 +302,7 @@ class RuntimeLifecycleTest(unittest.TestCase):
         return str(path)
 
     def test_activation_publishes_private_state_and_deactivation_removes_it(self) -> None:
-        runtime = DestinationRuntime(self.root, self.supervisor("trap 'exit 0' TERM INT\nwhile true; do sleep 1; done"))
+        runtime = DestinationRuntime("program-a", self.root, self.supervisor("trap 'exit 0' TERM INT\nwhile true; do sleep 1; done"))
         self.assertEqual(runtime.public_ids(), [])
         with patch.object(destination_runtime.time, "sleep"):
             runtime.activate(plan("rtmp://one.example/live/key-one", "rtmp://two.example/live/key-two"))
@@ -306,7 +321,7 @@ class RuntimeLifecycleTest(unittest.TestCase):
 
     def test_unreapable_supervisors_are_killed_after_the_grace_period(self) -> None:
         stubborn, finished = FakeProcess(exits_on_terminate=False), FakeProcess(polled=0)
-        runtime = DestinationRuntime(self.root)
+        runtime = DestinationRuntime("program-a", self.root)
         runtime.processes = [stubborn, finished]  # type: ignore[list-item]
         runtime.deactivate()
         self.assertTrue(stubborn.terminated)
@@ -317,7 +332,7 @@ class RuntimeLifecycleTest(unittest.TestCase):
 
     def test_exec_failures_roll_back_every_started_supervisor(self) -> None:
         started = FakeProcess()
-        runtime = DestinationRuntime(self.root, "/missing/relay-dest.sh")
+        runtime = DestinationRuntime("program-a", self.root, "/missing/relay-dest.sh")
         outcomes = [started, FileNotFoundError("exec failed")]
 
         def launch(command: list[str], **_kwargs: object) -> object:

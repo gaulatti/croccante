@@ -47,10 +47,15 @@ INPUT_SCHEMA = {"type": "object", "properties": {}, "additionalProperties": Fals
 
 @dataclass(frozen=True)
 class Readers:
-    """Injected in-process state readers. Each returns a fresh mapping or list."""
+    """Injected in-process state readers, across every program in the runtime.
+
+    ``destinations`` returns one row per destination, each tagged with its
+    ``programId``. ``as_aired`` maps a program identifier to its capture
+    snapshot. ``health`` returns ``{"programs": [<state per program>]}``.
+    """
 
     destinations: Callable[[], list[Mapping[str, object]]]
-    as_aired: Callable[[], Mapping[str, object]]
+    as_aired: Callable[[], Mapping[str, Mapping[str, object]]]
     health: Callable[[], Mapping[str, object]]
 
 
@@ -66,6 +71,7 @@ def _destinations(readers: Readers) -> dict[str, object]:
     return {
         "destinations": [
             {
+                "programId": str(row["programId"]),
                 "index": int(row["index"]),
                 "mode": str(row["mode"]),
                 "supervisorHealthy": bool(row["supervisorHealthy"]),
@@ -78,28 +84,39 @@ def _destinations(readers: Readers) -> dict[str, object]:
 
 
 def _as_aired(readers: Readers) -> dict[str, object]:
-    snapshot = readers.as_aired()
+    snapshots = readers.as_aired()
     return {
-        "capture": {
-            "state": str(snapshot.get("state", "unavailable")),
-            "segments": int(snapshot.get("segments", 0)),
-            "bytes": int(snapshot.get("bytes", 0)),
-            "recorderFailures": int(snapshot.get("recorder_failures", 0)),
-        }
+        "captures": [
+            {
+                "programId": str(program_id),
+                "capture": {
+                    "state": str(snapshot.get("state", "unavailable")),
+                    "segments": int(snapshot.get("segments", 0)),
+                    "bytes": int(snapshot.get("bytes", 0)),
+                    "recorderFailures": int(snapshot.get("recorder_failures", 0)),
+                },
+            }
+            for program_id, snapshot in sorted(snapshots.items())
+        ]
     }
 
 
 def _health(readers: Readers) -> dict[str, object]:
-    state = readers.health()
-    destinations = state.get("destinations", [])
+    programs = readers.health()["programs"]
     return {
-        "health": {
-            "requestedState": str(state["requestedState"]),
-            "actualState": str(state["actualState"]),
-            "mode": str(state["mode"]),
-            "publisherConnected": bool(state["publisherConnected"]),
-            "destinationModes": [str(item["mode"]) for item in destinations],  # type: ignore[index]
-        }
+        "programs": [
+            {
+                "programId": str(state["programId"]),
+                "health": {
+                    "requestedState": str(state["requestedState"]),
+                    "actualState": str(state["actualState"]),
+                    "mode": str(state["mode"]),
+                    "publisherConnected": bool(state["publisherConnected"]),
+                    "destinationModes": [str(item["mode"]) for item in state["destinations"]],  # type: ignore[index]
+                },
+            }
+            for state in programs  # type: ignore[union-attr]
+        ]
     }
 
 

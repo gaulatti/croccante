@@ -240,7 +240,7 @@ class ExactProfileHTTPTest(control.ControlServerCase):
         flag.start()
         self.addCleanup(flag.stop)
         super().setUp()
-        self.assertTrue(self.cs.FILLER_STORE.exact_profiles)
+        self.assertTrue(self.program.filler.exact_profiles)
 
     def payload(self):
         return {
@@ -264,12 +264,12 @@ class ExactProfileHTTPTest(control.ControlServerCase):
         self.assertNotIn("downloadUrl", str(result))
         status, result = self.start(version="v2")
         self.assertEqual(status, 200, result)
-        self.assertEqual((self.cs.CONTROL_DIR / "active-filler.version").read_text().strip(), "v2")
+        self.assertEqual((self.program.control_dir / "active-filler.version").read_text().strip(), "v2")
         self.assertEqual(self.stop()[0], 200)
 
     def test_bad_profile_and_identity_cannot_prepare_or_replace_known_good(self):
         self.assertEqual(self.put("good", self.payload())[0], 200)
-        before = self.cs.FILLER_STORE.public_state("good")
+        before = self.program.filler.public_state("good")
         payload = self.payload()
         payload["profile"].pop("videoBufsize")
         status, failure, _ = self.put("bad", payload)
@@ -277,17 +277,18 @@ class ExactProfileHTTPTest(control.ControlServerCase):
         self.assertEqual(failure["reason"], "invalid-profile")
         self.assertEqual(self.put("denied", self.payload(), token=None)[0], 401)
         status, _, _ = self.call("PUT", "/v1/programs/other/fillers/wrong", body=self.payload(),
-                                  headers={"Idempotency-Key": "exact-http-command"})
-        self.assertEqual(status, 404)
-        self.assertEqual(self.cs.FILLER_STORE.public_state("good"), before)
-        self.assertIsNone(self.cs.FILLER_STORE.manifest("bad"))
+                                  headers={"Idempotency-Key": "exact-http-command"}, token=None)
+        self.assertEqual(status, 401)
+        self.assertIsNone(self.cs.REGISTRY.get("other"))
+        self.assertEqual(self.program.filler.public_state("good"), before)
+        self.assertIsNone(self.program.filler.manifest("bad"))
 
     def test_legacy_prepared_media_does_not_authorize_an_exact_start(self):
-        legacy_store = FillerStore(self.cs.FILLER_STORE.root, control.PROGRAM)
+        legacy_store = FillerStore(self.program.filler.root, control.PROGRAM)
         payload = self.payload()
         payload["profile"] = dict(BASE)
         legacy_store.prepare("legacy", payload, "local-test")
         before = legacy_store.public_state("legacy")
         self.assertEqual(self.start(version="legacy")[0], 409)
-        self.assertFalse((self.cs.CONTROL_DIR / "active-filler.version").exists())
+        self.assertFalse((self.program.control_dir / "active-filler.version").exists())
         self.assertEqual(legacy_store.public_state("legacy"), before)

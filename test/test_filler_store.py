@@ -188,7 +188,7 @@ class FillerStoreRuntimeTest(unittest.TestCase):
             }
             for _ in range(50):
                 try:
-                    if call("GET", "/v1/programs/program-a/session")[0] == 200:
+                    if call("GET", "/v1/programs")[0] == 200:
                         break
                 except OSError:
                     time.sleep(0.05)

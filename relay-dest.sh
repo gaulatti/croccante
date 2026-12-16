@@ -1,13 +1,14 @@
 #!/bin/sh
-# One long-lived supervisor per destination.
+# One long-lived supervisor per destination of one program.
 #
-# Invoked as: relay-dest.sh <index>
+# Invoked as: relay-dest.sh <programId> <index>
 # Reads its destination URL from CROCCANTE_DESTINATION_URL in its process
 # environment, which the control server sets when it starts this supervisor.
 # The URL is never written to disk, so no key material is baked into a
 # generated script or left in the state directory. A tiny
 # libavformat boundary shim replaces the harmless loopback output placeholder
 # from private process state only when ffmpeg opens its outbound connection.
+# Nothing here reads or writes another program's files.
 #
 # Lifecycle:
 #   idle      — explicitly stopped; nothing is pushed
@@ -22,19 +23,20 @@
 
 set -u
 
-IDX="$1"
 . /usr/local/bin/relay-lib.sh
+use_program "${1:?program identifier is required}" || exit 1
+IDX="${2:?destination index is required}"
 
-LOG_TAG="dest-$IDX"
-STATE_FILE="$STATE_DIR/dest-$IDX.state"
-FFMPEG_PID_FILE="$STATE_DIR/dest-$IDX.ffmpeg.pid"
+LOG_TAG="dest:$PROGRAM_ID:$IDX"
+STATE_FILE="$PROGRAM_DIR/dest-$IDX.state"
+FFMPEG_PID_FILE="$PROGRAM_DIR/dest-$IDX.ffmpeg.pid"
 
 DST="${CROCCANTE_DESTINATION_URL:-}"
 if [ -z "$DST" ]; then
-    echo "dest-$IDX: CROCCANTE_DESTINATION_URL is not set in the supervisor environment" >&2
+    echo "dest:$PROGRAM_ID:$IDX: CROCCANTE_DESTINATION_URL is not set in the supervisor environment" >&2
     exit 1
 fi
-DEST_ID=$(cat "$STATE_DIR/dest-$IDX.id")
+DEST_ID=$(cat "$PROGRAM_DIR/dest-$IDX.id")
 case "$DST" in
     srt://*)
         OUTPUT_FORMAT="mpegts"
@@ -49,7 +51,6 @@ DESTINATION_SHIM="/usr/local/lib/croccante-destination-shim.so"
 
 RW_TIMEOUT="${RELAY_RW_TIMEOUT:-10000000}"
 BACKOFF_MAX="${RELAY_BACKOFF_MAX:-30}"
-RTMP_APP="${RTMP_APP:-live}"
 
 backoff=1
 
@@ -76,9 +77,11 @@ log "supervisor up, destination id: $DEST_ID"
 set_state idle
 
 while true; do
-    STREAM=""
+    # The publisher marker holds the application the publisher was admitted on
+    # (ingest, or the one-release live alias). The stream name is the program.
+    APPLICATION=""
     if [ -f "$PUBLISHER_FILE" ]; then
-        STREAM=$(cat "$PUBLISHER_FILE" 2>/dev/null)
+        APPLICATION=$(cat "$PUBLISHER_FILE" 2>/dev/null)
     fi
 
     if ! session_started; then
@@ -87,15 +90,15 @@ while true; do
         continue
     fi
 
-    if [ -z "${STREAM:-}" ] && [ ! -f "$PUBLISHER_SEEN_FILE" ]; then
+    if [ -z "${APPLICATION:-}" ] && [ ! -f "$PUBLISHER_SEEN_FILE" ]; then
         set_state waiting
         sleep 1
         continue
     fi
 
-    if [ -n "${STREAM:-}" ]; then
+    if [ -n "${APPLICATION:-}" ]; then
         MODE=relaying
-        SRC="rtmp://127.0.0.1:1935/$RTMP_APP/$STREAM"
+        SRC="rtmp://127.0.0.1:1935/$APPLICATION/$PROGRAM_ID"
         log "relaying source to destination id: $DEST_ID"
     else
         MODE=filler

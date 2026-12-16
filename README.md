@@ -44,7 +44,8 @@ explicit Stop, validation/reload, and new Start.
 
 ## Explicit broadcast lifecycle
 
-One Croccante runtime serves one required `PROGRAM_ID`. Its control API listens
+One Croccante runtime serves up to `CROCCANTE_MAX_PROGRAMS` programs (default 16),
+each identified by an opaque program ID. Its control API listens
 on port 8081 and must stay on the private `broadcast-control` Docker network.
 It requires a bearer token mounted at `CONTROL_TOKEN_FILE`; the token is never
 accepted on the command line or returned by the API.
@@ -94,7 +95,7 @@ are in [docs/mcp.md](docs/mcp.md).
 | Field      | Value                          |
 |------------|--------------------------------|
 | Service    | Custom                         |
-| Server     | `rtmp://<server-ip>:1935/live` |
+| Server     | `rtmp://<server-ip>:1935/ingest/<programId>` (token required) |
 | Stream key | anything (e.g. `stream`)       |
 
 ## Running it
@@ -107,7 +108,6 @@ Locally:
 ```bash
 docker build -t croccante:dev .
 docker run --rm -p 1935:1935 \
-  -e PROGRAM_ID=example-program \
   -e AWS_REGION=us-east-1 \
   --mount type=bind,src="$PWD/control-token",dst=/run/secrets/croccante-control-token,readonly \
   --mount type=bind,src="$PWD/aws-credentials",dst=/run/secrets/aws-credentials,readonly \
@@ -173,8 +173,6 @@ croccante/
 ├── destination_url_shim.c # Keeps resolved output URLs out of ffmpeg argv
 ├── entrypoint.sh        # Initializes stopped state and execs nginx
 ├── relay-dest.sh        # One supervisor per destination: relay, retry, back off
-├── relay-start.sh       # nginx exec_publish hook   — records the live stream name
-├── relay-stop.sh        # nginx exec_publish_done   — clears it
 ├── relay-lib.sh         # Shared helpers (atomic writes, pid checks, counters)
 ├── healthcheck.sh       # Relay-aware container healthcheck
 ├── control-server.py    # Authenticated, program-scoped Start/Stop/state API

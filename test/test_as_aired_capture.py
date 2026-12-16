@@ -19,10 +19,12 @@ from as_aired_capture import (
     CaptureConfigError,
     CaptureSettings,
     apply_retention,
+    apply_shared_retention,
     build_capture_command,
     build_probe_command,
     derive_source_timeline,
     parse_probe,
+    shared_usage,
     usage,
 )
 from recording_manifest import RecordingContractError, load_manifest, validate_manifest
@@ -532,6 +534,54 @@ class IsolationTests(Base):
             if path.is_file() and path.suffix in {".json", ".txt"}:
                 self.assertNotIn("SENTINEL", path.read_text())
                 self.assertNotIn("rtmp", path.read_text())
+
+
+class SharedRetentionTests(Base):
+    """Several programs record under one shared root; storage and retention bounds span all of them."""
+
+    def make(self, program: str, session_id: str, *, days: int = 7, size: int = 100, hold: bool = False) -> Path:
+        self.settings = CaptureSettings.from_mapping(
+            raw(retentionDays=days, legalHold=hold), root=self.root / program, shared_root=self.root
+        )
+        cap = self.facade(session_id=session_id, destination_count=1)
+        cap.destination_started(1)
+        self.clock.advance(seconds=1)
+        cap.destination_ended(1, "accepted", 10, None)
+        self.segment(cap.session.directory, 1, size)
+        cap.close()
+        return cap.session.directory
+
+    def test_quota_evicts_the_oldest_session_whichever_program_holds_it(self) -> None:
+        older_a = self.make("program-a", "11111111-1111-4111-8111-111111111111", size=400, days=30)
+        self.clock.advance(minutes=1)
+        newer_b = self.make("program-b", "22222222-2222-4222-8222-222222222222", size=400, days=30)
+        self.assertGreater(shared_usage(self.root), 1_000)
+        result = apply_shared_retention(self.root, self.clock(), 1_000)
+        self.assertEqual(result["quota"], 1)
+        self.assertFalse(older_a.exists())
+        self.assertTrue(newer_b.exists())
+
+    def test_expired_sessions_go_across_programs_and_legal_holds_stay(self) -> None:
+        old_a = self.make("program-a", "11111111-1111-4111-8111-111111111111", days=1)
+        held_b = self.make("program-b", "22222222-2222-4222-8222-222222222222", days=1, hold=True)
+        fresh_b = self.make("program-b", "33333333-3333-4333-8333-333333333333", days=30)
+        self.clock.advance(days=2)
+        result = apply_shared_retention(self.root, self.clock(), 10**9)
+        self.assertEqual(result["expired"], 1)
+        self.assertFalse(old_a.exists())
+        self.assertTrue(held_b.exists() and fresh_b.exists())
+
+    def test_a_missing_shared_root_and_under_quota_are_no_ops(self) -> None:
+        self.assertEqual(apply_shared_retention(self.root / "absent", self.clock(), 1), {"expired": 0, "quota": 0, "kept": 0})
+        self.make("program-a", "11111111-1111-4111-8111-111111111111")
+        self.assertEqual(apply_shared_retention(self.root, self.clock(), 10**9)["quota"], 0)
+
+
+    def test_eviction_stops_when_every_deletable_session_is_gone_and_the_quota_is_still_exceeded(self) -> None:
+        only = self.make("program-a", "11111111-1111-4111-8111-111111111111", size=400, days=30)
+        result = apply_shared_retention(self.root, self.clock(), 0)
+        self.assertEqual(result["quota"], 1)
+        self.assertFalse(only.exists())
 
 
 class RetentionTests(Base):

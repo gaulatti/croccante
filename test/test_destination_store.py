@@ -161,12 +161,12 @@ class DestinationStoreTest(unittest.TestCase):
             # every runner's coreutils, so a lock race could let both live.
             supervisor.write_text(
                 "#!/bin/sh\n"
-                "[ \"$1\" = 2 ] && exit 1\n"
+                "[ \"$2\" = 2 ] && exit 1\n"
                 "trap 'exit 0' TERM INT\nwhile true; do sleep 1; done\n",
                 encoding="utf-8",
             )
             supervisor.chmod(0o700)
-            runtime = DestinationRuntime(root, str(supervisor))
+            runtime = DestinationRuntime("program-a", root, str(supervisor))
             parsed = parse_selection({
                 "version": "atomic-v1",
                 "destinations": [

@@ -227,6 +227,22 @@ class AWSSecretsManagerProvider:
             raise DestinationError("invalid_secret_payload")
         return value
 
+    def current(self, secret_id: str) -> Mapping[str, object]:
+        """The secret's AWSCURRENT version, for values that rotate in place (publish tokens)."""
+        try:
+            response = self.client.get_secret_value(SecretId=secret_id, VersionStage="AWSCURRENT")
+        except Exception as exc:
+            raise DestinationError("secret_unavailable") from exc
+        if not isinstance(response.get("SecretString"), str):
+            raise DestinationError("secret_version_mismatch")
+        try:
+            value = json.loads(response["SecretString"])
+        except json.JSONDecodeError as exc:
+            raise DestinationError("invalid_secret_payload") from exc
+        if not isinstance(value, dict):
+            raise DestinationError("invalid_secret_payload")
+        return value
+
 
 class FileSecretProvider:
     """Explicit non-production provider for deterministic local relay tests."""
@@ -246,6 +262,9 @@ class FileSecretProvider:
         if not isinstance(value, dict):
             raise DestinationError("secret_unavailable")
         return value
+
+    def current(self, secret_id: str) -> Mapping[str, object]:
+        return self.get(secret_id, "AWSCURRENT")
 
 
 def provider_from_environment() -> SecretProvider:

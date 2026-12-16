@@ -2,18 +2,58 @@
 
 ## Shape
 
+One runtime serves up to `CROCCANTE_MAX_PROGRAMS` programs (default 16). Each
+program has an opaque program ID. Publishers use the single `ingest` application
+with that ID as the stream name.
+
 ```
-                                   ┌─► destination 1
-Alana ─► nginx-rtmp (app "live") ──├─► destination 2
-         │                         └─► destination 3
-         │  exec_publish / exec_publish_done
-         ▼
-   publisher marker  ◄── polled by one supervisor per destination
+                                          ┌─► program-a destination 1
+Alana ─► nginx-rtmp (app "ingest",  ──────├─► program-a destination 2
+         stream = program ID)             └─► program-b destination 1 ...
+         │  on_publish / on_publish_done
+         ▼  (loopback HTTP to the control server)
+   control server: admits (program, token) ──► programs/<id>/publisher marker
+                                               ▲ polled by one supervisor per
+                                               │ (program, destination)
 ```
 
-nginx accepts exactly one publisher. It does **not** push anywhere itself.
-Fan-out is done by one long-lived supervisor process per destination, each
-running `ffmpeg -c copy` from the local nginx back out to its destination.
+nginx accepts a publisher only after the control server admits it. nginx does
+**not** push anywhere itself. Fan-out is done by one long-lived supervisor per
+(program, destination), each running `ffmpeg -c copy` from the local nginx back
+out to its destination.
+
+## Programs
+
+- **Creation.** The first authenticated `PUT …/destinations/{version}` or
+  `PUT …/fillers/{version}` for an identifier creates that program. A request that
+  fails validation creates nothing. Once `CROCCANTE_MAX_PROGRAMS` programs exist,
+  a new identifier gets `409`. Known programs keep working.
+- **Unknown programs.** Reads and lifecycle commands for a program that was never
+  created get `404`. A publish for an unknown program is refused. `GET /v1/programs`
+  lists the known programs with their state and whether a deploy may replace the
+  container.
+- **Isolation.** Each program owns `$STATE_DIR/programs/<programId>/`: requested
+  state, publisher marker, destination supervisors, filler pointer, command log
+  and metrics. Start, Stop, filler switch, publisher loss and supervisor failure
+  touch only that directory. Supervisors are keyed by `(programId, destinationId)`.
+  Each program has its own command lock.
+- **Publishing.** A publisher connects to `rtmp://<host>:1935/ingest/<programId>`
+  and passes that program's publish token as the `token` argument. nginx calls
+  `POST /internal/publish-auth` on loopback with `name`, `app` and `token`. The
+  control server answers `200` only for a known program, the `ingest` or `live`
+  application, and that program's token, compared in constant time. Anything else
+  is `403`, and nginx drops the publisher. `application live` remains as an alias
+  for one release, on the same rules.
+- **Tokens.** The token is the `token` field of the Secrets Manager secret
+  `croccante/programs/<programId>/publish-token`, read at `AWSCURRENT`. It is cached
+  for at most 60 seconds. An unreadable secret refuses the publisher and is not
+  cached.
+- **Publisher end.** `publish-done` clears a program's marker only when the
+  application it names matches the admitted one.
+- **As-aired capture.** Each program records under `as-aired/<programId>/`. The
+  50 GiB storage bound and 168-hour retention apply across all programs. Over
+  quota, the oldest terminal session of any program is deleted first. Running and
+  legal-hold sessions are never deleted.
 
 ## Why supervisors instead of nginx `push`
 
@@ -43,29 +83,19 @@ session, supervisors switch to filler and wait for the publisher to return.
 
 ## State directory layout
 
-`/run/croccante` is root-owned and holds ephemeral destination URLs, pid files,
-and supervisor state. URLs are removed on Stop and never enter the durable
-filler store or command records. Its mode is `0710`: the nginx group may search
-the directory to reach its hook leaf, but cannot list it. The root-owned
-`control` subtree and its files remain unreadable to nginx.
+`/run/croccante` is root-owned. Each program lives under `programs/<programId>/`,
+which holds its destination URLs, pid files, supervisor state, publisher marker,
+requested state and command journal. Destination URLs are removed on Stop and
+never enter the durable filler store or command records. The tree is mode `0700`.
 
-`/run/croccante/hooks` is owned by the **nginx worker user**, because
-`exec_publish` hooks run as that user and must be able to write the publisher
-marker. `/run/croccante/metrics` uses the same search-only parent boundary so
-nginx can reach the writable `metrics/hooks` leaf. Nothing else writable by
-nginx lives in either tree. This split means a compromised nginx worker cannot
-rewrite where the stream is being sent or read the explicit lifecycle state.
+nginx writes nothing to the host. Its `on_publish` and `on_publish_done` callbacks
+go to the control server, which alone writes the publisher marker and the publisher
+counters. A compromised nginx worker can reach the callbacks, and they refuse any
+program token it does not hold. It cannot read or rewrite destinations or lifecycle
+files.
 
-nginx discards the stdout of `exec_publish` children, so the hooks log to
-`hooks/hooks.log` and the entrypoint tails that file onto the container's
-stdout. Without this, hook failures are completely silent — which is exactly
-how the permission bug above went unnoticed during development.
-
-The smoke harness checks this boundary before exercising media: as nginx it
-must traverse the two parents and write both hook leaves, while remaining
-unable to read `control/requested.state`. It then connects a publisher while
-stopped and requires the publisher marker before issuing Start. These checks
-fail at the permission fault instead of cascading into zero-byte sink failures.
+`programs/<programId>/metrics` holds the numeric counters the supervisors write.
+The control server renders them with the program label.
 
 ## Three constraints that are easy to get wrong
 
@@ -80,10 +110,9 @@ ffmpeg 6; Alpine 3.21 ships ffmpeg 6.1.2, which rejects it outright with
 `Unrecognized option 'stimeout'`. The correct option for bounding a stalled
 RTMP socket is `-rw_timeout`.
 
-**Teardown belongs to the supervisor, not the hook.** The nginx hooks run as the
-nginx user; relay ffmpeg processes belong to root. A hook cannot signal them.
-Each supervisor therefore runs a watchdog alongside its ffmpeg that kills the
-child once the publisher marker disappears.
+**Teardown belongs to the supervisor, not the callback.** nginx's callbacks do not
+signal relay ffmpeg processes. Each supervisor runs a watchdog alongside its own
+ffmpeg that kills the child once its program's publisher marker disappears.
 
 ## RTMPS and the process-argument boundary
 
@@ -119,9 +148,9 @@ session's secret boundary. Stop terminates the process and removes the files.
 
 - nginx is not accepting on 1935;
 - the lifecycle control process has died;
-- any supervisor process has died;
-- **nginx reports a connected publisher but no publisher marker exists** — the
-  signature of a broken `exec_publish` hook, which is otherwise invisible;
+- any supervisor process of any program has died;
+- **nginx reports more connected publishers than the control server has admitted**
+  — the signature of a broken publish callback, which is otherwise invisible;
 - a stopped destination is not idle or still owns an ffmpeg process;
 - a started destination remains `idle`/`waiting` after live media has appeared;
 - a supervisor claims to be `relaying` but has no live ffmpeg.
@@ -200,8 +229,11 @@ delivery from reopening a session after a newer Stop.
 
 `control-server.py` listens on the internal `broadcast-control` Docker network.
 The production workflow does not publish port 8081 to the host or internet.
-Every request is scoped to the configured `PROGRAM_ID` and uses a bearer token
-read from a mounted secret file. Responses expose lifecycle, publisher,
+Every program route names its program in the path and uses a bearer token read
+from a mounted secret file. An unknown program gets `404`, and only an authenticated
+first PUT creates one, up to the maximum. `GET /v1/programs` lists them.
+`/internal/publish-auth` and `/internal/publish-done` are the nginx callbacks. They
+accept loopback clients only and take no bearer token, because nginx sends none. Responses expose lifecycle, publisher,
 supervisor, and per-destination mode/health state, but never destination URLs,
 stream keys, or credentials. Croccante authenticates only Alana machine calls;
 operator identity and Pompeii authorization remain upstream concerns.
@@ -218,13 +250,14 @@ The collector reads runtime state rather than destination configuration. It
 exports container PID 1 CPU, resident memory, and file descriptors; build
 identity; requested session and publisher lifecycle; aggregate destination
 counts; relay attempts, outcomes, retries and backoff; filler activation; and
-control-request counts and duration. Supervisor and nginx hook processes write
-only numeric counter files under `/run/croccante/metrics`.
+control-request counts and duration. Supervisors write only numeric counter files
+under their own program's `metrics` directory.
 
-Metric labels are a closed set. Destination slots 1 through 20 are identified
+Metric labels are a closed set. The `program` label carries the opaque program
+identifier, and there are at most `CROCCANTE_MAX_PROGRAMS` of them. Destination slots 1 through 20 are identified
 only by number, and any larger configured set is aggregated as `overflow`.
 States, results, routes, methods, publisher events, service, and build version
-are likewise bounded. Program IDs, publisher stream names, destination names,
+are likewise bounded. Publisher stream names, destination names,
 URLs, stream keys, credentials, and error contents are never labels or sample
 values. This keeps series cardinality predictable and the scrape safe to use
 for fleet alerting.

@@ -30,8 +30,6 @@ RUN python3 -m pip install --no-cache-dir --break-system-packages -r /tmp/requir
 COPY nginx.conf        /etc/nginx/nginx.conf
 COPY relay-lib.sh      /usr/local/bin/relay-lib.sh
 COPY relay-dest.sh     /usr/local/bin/relay-dest.sh
-COPY relay-start.sh    /usr/local/bin/relay-start.sh
-COPY relay-stop.sh     /usr/local/bin/relay-stop.sh
 COPY healthcheck.sh    /usr/local/bin/healthcheck.sh
 COPY control-server.py /usr/local/bin/control-server.py
 COPY destination_store.py /usr/local/bin/destination_store.py
@@ -42,7 +40,7 @@ COPY filler_store.py   /usr/local/bin/filler_store.py
 COPY as_aired_capture.py /usr/local/bin/as_aired_capture.py
 COPY capture_runtime.py /usr/local/bin/capture_runtime.py
 COPY recording_manifest.py /usr/local/bin/recording_manifest.py
-COPY mcp_*.py pompeii_client.py /usr/local/bin/
+COPY mcp_*.py pompeii_client.py programs.py /usr/local/bin/
 COPY entrypoint.sh     /entrypoint.sh
 
 RUN chmod +x /entrypoint.sh /usr/local/bin/relay-*.sh /usr/local/bin/healthcheck.sh /usr/local/bin/control-server.py

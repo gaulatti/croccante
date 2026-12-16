@@ -32,8 +32,10 @@ def destinations():
             "publisherProcessHealthy": True,
             "streamKey": STREAM_KEY,
             "url": DESTINATION_URL,
+            "programId": "program-a",
         },
-        {"index": 2, "id": None, "mode": "backoff", "supervisorHealthy": False, "publisherProcessHealthy": False},
+        {"index": 2, "id": None, "mode": "backoff", "supervisorHealthy": False, "publisherProcessHealthy": False,
+         "programId": "program-a"},
     ]
 
 
@@ -64,7 +66,11 @@ def health():
 
 
 def readers(**overrides) -> Readers:
-    values = {"destinations": destinations, "as_aired": capture, "health": health}
+    values = {
+        "destinations": destinations,
+        "as_aired": lambda: {"program-a": capture()},
+        "health": lambda: {"programs": [health()]},
+    }
     values.update(overrides)
     return Readers(**values)
 
@@ -89,8 +95,8 @@ class ListDestinationsTest(unittest.TestCase):
         self.assertEqual(
             outcome.payload["destinations"],
             [
-                {"index": 1, "mode": "relaying", "supervisorHealthy": True, "publisherProcessHealthy": True},
-                {"index": 2, "mode": "backoff", "supervisorHealthy": False, "publisherProcessHealthy": False},
+                {"programId": "program-a", "index": 1, "mode": "relaying", "supervisorHealthy": True, "publisherProcessHealthy": True},
+                {"programId": "program-a", "index": 2, "mode": "backoff", "supervisorHealthy": False, "publisherProcessHealthy": False},
             ],
         )
         self.assertEqual(outcome.payload["untrusted"], {"destinationIds": ["primary"]})
@@ -108,17 +114,17 @@ class AsAiredTest(unittest.TestCase):
         outcome = call_tool("get_as_aired", readers())
         self.assertEqual(
             outcome.payload,
-            {"capture": {"state": "recording", "segments": 4, "bytes": 2048, "recorderFailures": 0}},
+            {"captures": [{"programId": "program-a", "capture": {"state": "recording", "segments": 4, "bytes": 2048, "recorderFailures": 0}}]},
         )
         text = json.dumps(outcome.payload)
         self.assertNotIn("private-stream-name", text)
         self.assertNotIn("rtmp://", text)
 
     def test_missing_fields_take_safe_defaults(self) -> None:
-        outcome = call_tool("get_as_aired", readers(as_aired=lambda: {}))
+        outcome = call_tool("get_as_aired", readers(as_aired=lambda: {"program-a": {}}))
         self.assertEqual(
             outcome.payload,
-            {"capture": {"state": "unavailable", "segments": 0, "bytes": 0, "recorderFailures": 0}},
+            {"captures": [{"programId": "program-a", "capture": {"state": "unavailable", "segments": 0, "bytes": 0, "recorderFailures": 0}}]},
         )
 
 
@@ -128,13 +134,18 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(
             outcome.payload,
             {
-                "health": {
-                    "requestedState": "started",
-                    "actualState": "started",
-                    "mode": "live",
-                    "publisherConnected": True,
-                    "destinationModes": ["relaying", "backoff"],
-                }
+                "programs": [
+                    {
+                        "programId": "program-a",
+                        "health": {
+                            "requestedState": "started",
+                            "actualState": "started",
+                            "mode": "live",
+                            "publisherConnected": True,
+                            "destinationModes": ["relaying", "backoff"],
+                        },
+                    }
+                ]
             },
         )
         text = json.dumps(outcome.payload)

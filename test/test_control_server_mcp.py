@@ -16,6 +16,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -77,16 +78,26 @@ def stub_modules() -> dict[str, object]:
     return stubs
 
 
+MCP_PROGRAM = "program-mcp-test"
+_STATE_ROOTS: list[tempfile.TemporaryDirectory] = []
+
+
 def load_control(environment: dict[str, str]):
-    with patch.dict(os.environ, {"PROGRAM_ID": "program-mcp-test", **environment}, clear=False):
+    # A private state root per load: the one program this harness creates keeps its files here.
+    state_root = tempfile.TemporaryDirectory()
+    _STATE_ROOTS.append(state_root)
+    environment = {"STATE_DIR": state_root.name, "FILLER_STORE_DIR": str(Path(state_root.name) / "fillers"), **environment}
+    with patch.dict(os.environ, environment, clear=False):
         with patch.dict(sys.modules, stub_modules()):
             spec = importlib.util.spec_from_file_location("control_server_mcp_under_test", SERVER_PATH)
             module = importlib.util.module_from_spec(spec)
             assert spec.loader is not None
             spec.loader.exec_module(module)
-    module.CAPTURE.snapshot = MagicMock(return_value={"state": "recording", "segments": 1, "bytes": 5, "recorder_failures": 0})
+    module.REGISTRY.create(MCP_PROGRAM).capture.snapshot = MagicMock(
+        return_value={"state": "recording", "segments": 1, "bytes": 5, "recorder_failures": 0}
+    )
     module.relay_metrics.collect.return_value = ""
-    module.relay_metrics.render_capture.return_value = ""
+    module.relay_metrics.render_program_captures.return_value = ""
     return module
 
 
@@ -183,7 +194,7 @@ class McpRouteTest(unittest.TestCase):
         authorizer.authorize.assert_called_once_with(TOKEN, PERMISSION)
 
     def test_list_destinations_reads_live_state_and_leaks_no_stream_key(self) -> None:
-        self.control.destination_state = lambda: [
+        self.control.destination_state = lambda program: [
             {"index": 1, "id": "primary", "mode": "relaying", "supervisorHealthy": True,
              "publisherProcessHealthy": True, "streamKey": "fictional-key-QQ", "url": "rtmps://x.example/app/fictional-key-QQ"},
         ]
@@ -198,16 +209,19 @@ class McpRouteTest(unittest.TestCase):
     def test_get_as_aired_uses_the_capture_snapshot(self) -> None:
         exchange = Exchange(self.control, "POST", "/mcp", MCP_HEADERS, rpc("tools/call", {"name": "get_as_aired"}))
         exchange.run(fake_authorizer(ALLOWED))
-        self.assertEqual(exchange.json["result"]["structuredContent"]["capture"]["segments"], 1)
+        self.assertEqual(
+            exchange.json["result"]["structuredContent"]["captures"],
+            [{"programId": MCP_PROGRAM, "capture": {"state": "recording", "segments": 1, "bytes": 5, "recorderFailures": 0}}],
+        )
 
     def test_get_health_reads_current_state(self) -> None:
-        self.control.current_state = lambda: {
-            "requestedState": "stopped", "actualState": "stopped", "mode": "idle",
+        self.control.current_state = lambda program: {
+            "programId": MCP_PROGRAM, "requestedState": "stopped", "actualState": "stopped", "mode": "idle",
             "publisherConnected": False, "destinations": [], "lastCommand": {"id": "cmd"},
         }
         exchange = Exchange(self.control, "POST", "/mcp", MCP_HEADERS, rpc("tools/call", {"name": "get_health"}))
         exchange.run(fake_authorizer(ALLOWED))
-        self.assertEqual(exchange.json["result"]["structuredContent"]["health"]["mode"], "idle")
+        self.assertEqual(exchange.json["result"]["structuredContent"]["programs"][0]["health"]["mode"], "idle")
         self.assertNotIn("cmd", exchange.body.decode())
 
     def test_pompeii_silence_is_503_with_retry_after_five(self) -> None:

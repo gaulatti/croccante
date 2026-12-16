@@ -10,7 +10,9 @@ so the test sees exactly what the runtime writes.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -165,13 +167,12 @@ class RestartRecoveryTest(unittest.TestCase):
         self.real_supervisors = False
 
     def boot(self, run: str, *, prepared: tuple[str, ...] = ("v1",), provider: FakeProvider | None = None,
-             real_supervisors: bool = False):
+             real_supervisors: bool = False, precreate: bool = True):
         """Load the control server as a new process. Only the persistent directory carries over."""
         global _loads
         _loads += 1
         state = self.root / run
         environment = {
-            "PROGRAM_ID": PROGRAM,
             "STATE_DIR": str(state),
             "CROCCANTE_STATE_DIR": str(self.persistent),
             "FILLER_STORE_DIR": str(self.fillers),
@@ -183,19 +184,31 @@ class RestartRecoveryTest(unittest.TestCase):
             module = importlib.util.module_from_spec(spec)
             assert spec.loader is not None
             spec.loader.exec_module(module)
-        (module.CONTROL_DIR / "commands").mkdir(parents=True, exist_ok=True)
-        (module.CONTROL_DIR / "destination-commands").mkdir(exist_ok=True)
-        module.FILLER_STORE = FakeFillers(prepared)
-        module.CAPTURE = FakeCapture()
+        def factory(program_id: str, directory: Path):
+            program = module.Program(program_id, directory)
+            program.filler = FakeFillers(prepared)
+            program.capture = FakeCapture()
+            program.destinations = (
+                DestinationRuntime(program_id, directory, "unused-supervisor") if real_supervisors
+                else FakeSupervisors(directory)
+            )
+            return program
+
+        module.REGISTRY._factory = factory
         module.DESTINATION_PROVIDER = provider or FakeProvider()
-        module.DESTINATION_RUNTIME = DestinationRuntime(state, "unused-supervisor") if real_supervisors else FakeSupervisors(state)
+        if precreate:
+            module.REGISTRY.create(PROGRAM)
         return module
 
     def start(self, module, key: str = "start-1", sequence: int = 1):
-        return module.apply_command("start", key, sequence, "v1", parse_selection(SELECTION))
+        return module.apply_command(module.REGISTRY.get(PROGRAM), "start", key, sequence, "v1", parse_selection(SELECTION))
+
+    @property
+    def record_path(self) -> Path:
+        return self.persistent / "programs" / PROGRAM / "session.json"
 
     def session_record(self) -> dict[str, object]:
-        return json.loads((self.persistent / "session.json").read_text(encoding="utf-8"))
+        return json.loads((self.record_path).read_text(encoding="utf-8"))
 
     def every_file_text(self, *roots: Path) -> dict[Path, str]:
         return {
@@ -213,10 +226,10 @@ class RestartRecoveryTest(unittest.TestCase):
         session_id = payload["sessionId"]
 
         after = self.boot("run-after")  # docker restart: fresh runtime state, same persistent volume
-        self.assertEqual(after.current_state()["requestedState"], "stopped")
+        self.assertEqual(after.current_state(after.REGISTRY.get(PROGRAM))["requestedState"], "stopped")
         after.readopt_session()
 
-        state = after.current_state()
+        state = after.current_state(after.REGISTRY.get(PROGRAM))
         self.assertEqual(state["requestedState"], "started")
         self.assertEqual(state["actualState"], "started", state)
         self.assertEqual(state["mode"], "waiting-for-publisher")
@@ -224,8 +237,8 @@ class RestartRecoveryTest(unittest.TestCase):
         self.assertEqual(state["filler"]["version"], "v1")
         self.assertEqual(state["destinationConfiguration"]["count"], 2)
         self.assertEqual([item["id"] for item in state["destinations"]], ["sink-a", "sink-b"])
-        self.assertEqual(after.DESTINATION_RUNTIME.activations, [["sink-a", "sink-b"]])
-        self.assertEqual(len(after.CAPTURE.starts), 1)
+        self.assertEqual(after.REGISTRY.get(PROGRAM).destinations.activations, [["sink-a", "sink-b"]])
+        self.assertEqual(len(after.REGISTRY.get(PROGRAM).capture.starts), 1)
 
     def test_restart_resolves_each_pinned_secret_version_again(self) -> None:
         self.start(self.boot("run-before"))
@@ -241,19 +254,19 @@ class RestartRecoveryTest(unittest.TestCase):
             self.assertEqual(self.start(before)[0], 200)
             after = self.boot("run-after", real_supervisors=True)
             after.readopt_session()
-            self.assertEqual(after.current_state()["actualState"], "started")
+            self.assertEqual(after.current_state(after.REGISTRY.get(PROGRAM))["actualState"], "started")
 
         self.assertEqual([process.env["CROCCANTE_DESTINATION_URL"] for process in self.process_spawns], [URL_A, URL_B, URL_A, URL_B])
-        self.assertEqual([process.args[1:] for process in self.process_spawns], [["1"], ["2"], ["1"], ["2"]])
+        self.assertEqual([process.args[1:] for process in self.process_spawns], [[PROGRAM, "1"], [PROGRAM, "2"], [PROGRAM, "1"], [PROGRAM, "2"]])
         volume = self.every_file_text(self.persistent)
         runtime = self.every_file_text(self.root / "run-before", self.root / "run-after")
-        self.assertIn(self.persistent / "session.json", volume)
+        self.assertIn(self.record_path, volume)
         self.assertTrue(volume and runtime, "the disk scan must cover files")
         for text in [*volume.values(), *runtime.values()]:
             for secret in (URL_A, URL_B, "fictional-key-a", "fictional-key-b"):
                 self.assertNotIn(secret, text)
-        self.assertEqual(list((self.root / "run-after").glob("dest-*.url")), [])
-        self.assertEqual(list(self.persistent.glob("dest-*.url")), [])
+                self.assertEqual(list(self.persistent.rglob("dest-*.url")), [])
+        self.assertEqual(list((self.root / "run-after").rglob("dest-*.url")), [])
 
     def fake_popen(self, args, env=None, **_kwargs):
         process = FakeProcess(list(args), dict(env) if env is not None else None)
@@ -269,11 +282,11 @@ class RestartRecoveryTest(unittest.TestCase):
 
         class RecordingServer:
             def __init__(self, address, handler) -> None:
-                observed["bound"] = after.requested_state()
+                observed["bound"] = after.requested_state(after.REGISTRY.get(PROGRAM))
 
             def serve_forever(self) -> None:
-                observed["serving"] = after.requested_state()
-                observed["active"] = after.DESTINATION_RUNTIME.active is not None
+                observed["serving"] = after.requested_state(after.REGISTRY.get(PROGRAM))
+                observed["active"] = after.REGISTRY.get(PROGRAM).destinations.active is not None
 
         with patch.object(after, "ThreadingHTTPServer", RecordingServer), \
                 patch.object(after, "run_capture", lambda: None), \
@@ -286,51 +299,67 @@ class RestartRecoveryTest(unittest.TestCase):
         provider = FakeProvider(missing=frozenset({("secret-b", "version-b")}))
         after = self.boot("run-after", provider=provider)
         after.readopt_session()
-        state = after.current_state()
+        state = after.current_state(after.REGISTRY.get(PROGRAM))
         self.assertEqual(state["requestedState"], "started")
         self.assertEqual((state["actualState"], state["mode"]), ("failed", "failed"))
-        self.assertIsNone(after.DESTINATION_RUNTIME.active)
-        self.assertEqual(after.CAPTURE.starts, [])
-        self.assertEqual(after.DESTINATION_RUNTIME.activations, [])
+        self.assertIsNone(after.REGISTRY.get(PROGRAM).destinations.active)
+        self.assertEqual(after.REGISTRY.get(PROGRAM).capture.starts, [])
+        self.assertEqual(after.REGISTRY.get(PROGRAM).destinations.activations, [])
 
     def test_missing_filler_keeps_the_session_started_and_resolves_nothing(self) -> None:
         self.start(self.boot("run-before"))
         provider = FakeProvider()
         after = self.boot("run-after", prepared=(), provider=provider)
         after.readopt_session()
-        state = after.current_state()
+        state = after.current_state(after.REGISTRY.get(PROGRAM))
         self.assertEqual((state["requestedState"], state["actualState"]), ("started", "failed"))
         self.assertEqual(provider.requests, [])
 
     def test_a_stopped_session_is_not_re_adopted(self) -> None:
         before = self.boot("run-before")
         self.start(before)
-        status, payload = before.apply_command("stop", "stop-1", 2, None, None)
+        status, payload = before.apply_command(before.REGISTRY.get(PROGRAM), "stop", "stop-1", 2, None, None)
         self.assertEqual((status, payload["commandResult"]["result"]), (200, "stopped"))
         self.assertEqual(self.session_record()["requestedState"], "stopped")
 
         provider = FakeProvider()
         after = self.boot("run-after", provider=provider)
         after.readopt_session()
-        self.assertEqual(after.current_state()["requestedState"], "stopped")
+        self.assertEqual(after.current_state(after.REGISTRY.get(PROGRAM))["requestedState"], "stopped")
         self.assertEqual(provider.requests, [])
-        self.assertEqual(after.DESTINATION_RUNTIME.activations, [])
+        self.assertEqual(after.REGISTRY.get(PROGRAM).destinations.activations, [])
+
+    def test_every_recorded_program_is_re_adopted_and_none_touches_another(self) -> None:
+        before = self.boot("run-before")
+        second = before.REGISTRY.create("program-two")
+        self.assertEqual(self.start(before)[0], 200)
+        status, _payload = before.apply_command(second, "start", "start-2", 1, "v1", parse_selection(SELECTION))
+        self.assertEqual(status, 200)
+        before.apply_command(before.REGISTRY.get(PROGRAM), "stop", "stop-1", 2, None, None)
+
+        after = self.boot("run-after", precreate=False)
+        after.readopt_session()
+        self.assertEqual([name for name, _ in after.REGISTRY.items()], [PROGRAM, "program-two"])
+        self.assertEqual(after.requested_state(after.REGISTRY.get(PROGRAM)), "stopped")
+        self.assertEqual(after.requested_state(after.REGISTRY.get("program-two")), "started")
+        self.assertEqual(after.REGISTRY.get(PROGRAM).destinations.activations, [])
+        self.assertEqual(len(after.REGISTRY.get("program-two").destinations.activations), 1)
 
     def test_no_record_means_nothing_is_re_adopted(self) -> None:
         after = self.boot("run-only")
         after.readopt_session()
-        self.assertEqual(after.current_state()["requestedState"], "stopped")
-        self.assertFalse((self.persistent / "session.json").exists())
+        self.assertEqual(after.current_state(after.REGISTRY.get(PROGRAM))["requestedState"], "stopped")
+        self.assertFalse((self.record_path).exists())
 
     def test_a_record_whose_selection_hash_no_longer_matches_is_not_resolved(self) -> None:
         self.start(self.boot("run-before"))
         record = self.session_record()
         record["destinationSelectionHash"] = "0" * 64
-        (self.persistent / "session.json").write_text(json.dumps(record), encoding="utf-8")
+        (self.record_path).write_text(json.dumps(record), encoding="utf-8")
         provider = FakeProvider()
         after = self.boot("run-after", provider=provider)
         after.readopt_session()
-        self.assertEqual((after.current_state()["requestedState"], after.current_state()["actualState"]), ("started", "failed"))
+        self.assertEqual((after.current_state(after.REGISTRY.get(PROGRAM))["requestedState"], after.current_state(after.REGISTRY.get(PROGRAM))["actualState"]), ("started", "failed"))
         self.assertEqual(provider.requests, [])
 
     def test_a_record_without_identity_fields_is_re_adopted_as_failed_and_writes_no_identity(self) -> None:
@@ -338,21 +367,40 @@ class RestartRecoveryTest(unittest.TestCase):
         record = self.session_record()
         for field in ("sessionId", "startedAt", "fillerVersion"):
             record.pop(field)
-        (self.persistent / "session.json").write_text(json.dumps(record), encoding="utf-8")
+        (self.record_path).write_text(json.dumps(record), encoding="utf-8")
         after = self.boot("run-after")
         after.readopt_session()
-        self.assertEqual(after.current_state()["actualState"], "failed")
-        self.assertFalse((after.CONTROL_DIR / "session.id").exists())
-        self.assertFalse((after.CONTROL_DIR / "started.at").exists())
-        self.assertFalse((after.CONTROL_DIR / "active-filler.version").exists())
+        self.assertEqual(after.current_state(after.REGISTRY.get(PROGRAM))["actualState"], "failed")
+        self.assertFalse((after.REGISTRY.get(PROGRAM).control_dir / "session.id").exists())
+        self.assertFalse((after.REGISTRY.get(PROGRAM).control_dir / "started.at").exists())
+        self.assertFalse((after.REGISTRY.get(PROGRAM).control_dir / "active-filler.version").exists())
+
+    def test_an_empty_record_is_ignored_like_a_missing_one(self) -> None:
+        self.start(self.boot("run-before"))
+        (self.record_path).write_text("", encoding="utf-8")
+        after = self.boot("run-after")
+        after.readopt_session()
+        self.assertEqual(after.current_state(after.REGISTRY.get(PROGRAM))["requestedState"], "stopped")
+
+    def test_directories_that_are_not_programs_or_exceed_the_maximum_are_not_re_adopted(self) -> None:
+        (self.persistent / "programs" / "..not-a-program").mkdir(parents=True)
+        (self.persistent / "programs" / PROGRAM).mkdir()
+        (self.persistent / "programs" / "program-two").mkdir()
+        after = self.boot("run-after", precreate=False)
+        after.REGISTRY.maximum = 1
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            after.readopt_session()
+        self.assertEqual([name for name, _ in after.REGISTRY.items()], [PROGRAM])
+        self.assertIn("program limit reached", output.getvalue())
 
     def test_an_unreadable_record_is_reported_and_nothing_is_re_adopted(self) -> None:
         self.start(self.boot("run-before"))
-        (self.persistent / "session.json").write_text("{not json", encoding="utf-8")
+        (self.record_path).write_text("{not json", encoding="utf-8")
         provider = FakeProvider()
         after = self.boot("run-after", provider=provider)
         after.readopt_session()
-        self.assertEqual(after.current_state()["requestedState"], "stopped")
+        self.assertEqual(after.current_state(after.REGISTRY.get(PROGRAM))["requestedState"], "stopped")
         self.assertEqual(provider.requests, [])
 
     def test_a_start_whose_record_and_rollback_writes_both_fail_still_refuses_cleanly(self) -> None:
@@ -360,8 +408,8 @@ class RestartRecoveryTest(unittest.TestCase):
         with patch.object(before, "persist_session", side_effect=OSError("disk full")):
             status, payload = self.start(before)
         self.assertEqual((status, payload["error"]), (503, "runtime_activation_failed"))
-        self.assertEqual(before.requested_state(), "stopped")
-        self.assertEqual(before.DESTINATION_RUNTIME.active, None)
+        self.assertEqual(before.requested_state(before.REGISTRY.get(PROGRAM)), "stopped")
+        self.assertEqual(before.REGISTRY.get(PROGRAM).destinations.active, None)
 
     # -- the durable record ---------------------------------------------------------------------
 
@@ -373,12 +421,12 @@ class RestartRecoveryTest(unittest.TestCase):
         self.assertEqual(record["fillerVersion"], "v1")
         self.assertEqual(record["destinationVersion"], "destinations-v1")
         self.assertEqual(record["destinations"], SELECTION["destinations"])
-        self.assertEqual(oct((self.persistent / "session.json").stat().st_mode & 0o777), "0o600")
-        text = (self.persistent / "session.json").read_text(encoding="utf-8")
+        self.assertEqual(oct((self.record_path).stat().st_mode & 0o777), "0o600")
+        text = (self.record_path).read_text(encoding="utf-8")
         for secret in (URL_A, URL_B, "fictional-key-a", "fictional-key-b", "rtmp://", "rtmps://"):
             self.assertNotIn(secret, text)
 
-        status, _payload = before.apply_command("stop", "stop-1", 2, None, None)
+        status, _payload = before.apply_command(before.REGISTRY.get(PROGRAM), "stop", "stop-1", 2, None, None)
         self.assertEqual(status, 200)
         stopped = self.session_record()
         self.assertEqual(stopped["requestedState"], "stopped")
@@ -389,10 +437,10 @@ class RestartRecoveryTest(unittest.TestCase):
         before = self.boot("run-before")
         self.start(before)
         with patch.object(before, "persist_session", side_effect=OSError("disk full")):
-            status, payload = before.apply_command("stop", "stop-1", 2, None, None)
+            status, payload = before.apply_command(before.REGISTRY.get(PROGRAM), "stop", "stop-1", 2, None, None)
         self.assertEqual(status, 503)
         self.assertEqual(payload["error"], "runtime_state_unwritable")
-        self.assertEqual(before.requested_state(), "started")
+        self.assertEqual(before.requested_state(before.REGISTRY.get(PROGRAM)), "started")
         self.assertEqual(self.session_record()["requestedState"], "started")
 
     # -- the supervisor receives its URL from its environment -------------------------------

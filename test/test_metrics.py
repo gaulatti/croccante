@@ -8,8 +8,6 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-os.environ["PROGRAM_ID"] = "bounded-test-program"
-
 import relay_metrics
 
 
@@ -50,23 +48,23 @@ class MetricsTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.state_dir = Path(self.temporary.name)
-        (self.state_dir / "control" / "commands").mkdir(parents=True)
-        (self.state_dir / "hooks").mkdir()
-        (self.state_dir / "metrics" / "hooks").mkdir(parents=True)
-        (self.state_dir / "control" / "requested.state").write_text("started\n")
-        (self.state_dir / "hooks" / "publisher").write_text("private-stream-name\n")
-        (self.state_dir / "hooks" / "publisher.seen").write_text("1\n")
-        (self.state_dir / "dest.count").write_text("22\n")
+        self.program_dir = self.state_dir / "programs" / "program-a"
+        (self.program_dir / "control" / "commands").mkdir(parents=True)
+        (self.program_dir / "metrics" / "hooks").mkdir(parents=True)
+        (self.program_dir / "control" / "requested.state").write_text("started\n")
+        (self.program_dir / "publisher").write_text("private-stream-name\n")
+        (self.program_dir / "publisher.seen").write_text("1\n")
+        (self.program_dir / "dest.count").write_text("22\n")
         for index in range(1, 23):
             state = "relaying" if index == 1 else "backoff" if index == 2 else "idle"
-            (self.state_dir / f"dest-{index}.state").write_text(f"{state}\n")
-            (self.state_dir / "metrics" / f"dest-{index}.attempt.total").write_text(
+            (self.program_dir / f"dest-{index}.state").write_text(f"{state}\n")
+            (self.program_dir / "metrics" / f"dest-{index}.attempt.total").write_text(
                 f"{index}\n"
             )
-        (self.state_dir / "metrics" / "dest-2.retry.total").write_text("3\n")
-        (self.state_dir / "metrics" / "dest-2.result-failure.total").write_text("3\n")
-        (self.state_dir / "metrics" / "dest-2.backoff.seconds").write_text("4\n")
-        (self.state_dir / "metrics" / "hooks" / "publisher-connect.total").write_text(
+        (self.program_dir / "metrics" / "dest-2.retry.total").write_text("3\n")
+        (self.program_dir / "metrics" / "dest-2.result-failure.total").write_text("3\n")
+        (self.program_dir / "metrics" / "dest-2.backoff.seconds").write_text("4\n")
+        (self.program_dir / "metrics" / "hooks" / "publisher-connect.total").write_text(
             "1\n"
         )
         relay_metrics.STATE_DIR = self.state_dir
@@ -103,6 +101,7 @@ class MetricsTest(unittest.TestCase):
         allowed_keys = {
             "event",
             "method",
+            "program",
             "result",
             "route",
             "service",
@@ -112,7 +111,7 @@ class MetricsTest(unittest.TestCase):
         }
         self.assertTrue(all(set(labels) <= allowed_keys for _, labels, _ in samples))
         self.assertIn(
-            ("croccante_relay_results_total", {"result": "failure", "slot": "2"}, 3.0),
+            ("croccante_relay_results_total", {"program": "program-a", "result": "failure", "slot": "2"}, 3.0),
             samples,
         )
         self.assertTrue(
@@ -147,8 +146,6 @@ class MetricsTest(unittest.TestCase):
         assert spec.loader is not None
         spec.loader.exec_module(control_server)
         control_server.STATE_DIR = self.state_dir
-        control_server.CONTROL_DIR = self.state_dir / "control"
-        control_server.HOOK_DIR = self.state_dir / "hooks"
         control_server.TOKEN_FILE = token_file
 
         server = control_server.ThreadingHTTPServer(

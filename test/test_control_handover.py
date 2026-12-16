@@ -70,6 +70,20 @@ class ControlHandoverTests(base.ControlServerCase):
             status, payload = self.internal("PUT", "/internal/handover", body=document)
         self.assertEqual((status, payload["error"]), (422, "unknown_secret_version"))
 
+    def test_import_for_a_new_program_creates_it_and_a_full_runtime_refuses_with_409(self) -> None:
+        document = self.started_document()
+        self.assertEqual(self.stop()[0], 200)
+        document["programId"] = "program-new"
+        self.assertIsNone(self.cs.REGISTRY.get("program-new"))
+        self.internal("PUT", "/internal/handover?program=program-new", body=document)
+        self.assertIsNotNone(self.cs.REGISTRY.get("program-new"))
+        for number in range(3, 17):
+            self.cs.REGISTRY.create(f"program-{number:02d}")
+        document["programId"] = "program-17"
+        status, payload = self.internal("PUT", "/internal/handover", body=document)
+        self.assertEqual((status, payload), (409, {"error": "program_limit_reached"}))
+        self.assertIsNone(self.cs.REGISTRY.get("program-17"))
+
     def test_import_requires_a_stopped_session(self) -> None:
         document = self.started_document()
         self.assertEqual(self.internal("PUT", "/internal/handover", body=document)[0], 409)
@@ -92,8 +106,8 @@ class ControlHandoverTests(base.ControlServerCase):
         self.assertEqual(self.internal("POST", "/internal/programs/other/release")[0], 404)
 
     def test_filler_and_secret_lookups_map_provider_failures(self) -> None:
-        ops = self.cs.ControlHandoverOps()
-        with patch.object(self.cs.FILLER_STORE, "ready_for_start", side_effect=PreparationError("x")):
+        ops = self.cs.ControlHandoverOps(self.program)
+        with patch.object(self.program.filler, "ready_for_start", side_effect=PreparationError("x")):
             self.assertFalse(ops.known_filler("v1"))
 
         def provider(error: Exception):

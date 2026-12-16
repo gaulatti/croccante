@@ -74,9 +74,12 @@ class CaptureSettings:
     video: dict[str, Any] | None
     audio: dict[str, Any] | None
     legal_hold: bool = False
+    # Every program's capture root, when the runtime runs several programs. The
+    # storage and retention bounds then apply across all of them, not per root.
+    shared_root: Path | None = None
 
     @staticmethod
-    def from_mapping(raw: Mapping[str, Any], *, root: Path) -> "CaptureSettings":
+    def from_mapping(raw: Mapping[str, Any], *, root: Path, shared_root: Path | None = None) -> "CaptureSettings":
         """Validate the settings; reject unknown, missing or out-of-bounds values."""
 
         if not isinstance(raw, Mapping):
@@ -117,6 +120,7 @@ class CaptureSettings:
             video=video,
             audio=audio,
             legal_hold=legal_hold,
+            shared_root=shared_root,
         )
         if settings.max_session_bytes > settings.max_total_bytes:
             raise CaptureConfigError("invalid_maxSessionBytes")
@@ -584,9 +588,13 @@ class AsAiredCapture:
     def _open(self) -> None:
         count, configuration_hash, session_id = self._args
         # A retention fault must not prevent the session; the quota check below still applies.
-        self._guard(lambda: apply_retention(self.settings.root, self._clock(), self.settings.max_total_bytes))
+        if self.settings.shared_root is None:
+            self._guard(lambda: apply_retention(self.settings.root, self._clock(), self.settings.max_total_bytes))
+        else:
+            self._guard(lambda: apply_shared_retention(self.settings.shared_root, self._clock(), self.settings.max_total_bytes))
         self.session = AsAiredSession(self.settings, destination_count=count, configuration_hash=configuration_hash, clock=self._clock, session_id=session_id)
-        if usage(self.settings.root) > self.settings.max_total_bytes:
+        stored = usage(self.settings.root) if self.settings.shared_root is None else shared_usage(self.settings.shared_root)
+        if stored > self.settings.max_total_bytes:
             self.session.fail("disk_full", "storage")
             return
         self.session.start_recording()
@@ -731,6 +739,22 @@ def usage(root: Path) -> int:
     return total
 
 
+def _terminal_sessions(root: Path) -> list[tuple[str, Path, str]]:
+    """(closedAt, directory, deleteAfter) for every session under root that retention may delete."""
+
+    candidates = []
+    for directory in sorted(root.iterdir()):
+        try:
+            uuid.UUID(directory.name, version=4)
+            manifest = load_manifest(directory / "manifest.json")
+        except (ValueError, OSError):
+            continue
+        if manifest["state"] not in _TERMINAL or manifest["retention"]["legalHold"]:
+            continue
+        candidates.append((manifest["closedAt"], directory, manifest["retention"]["deleteAfter"]))
+    return candidates
+
+
 def apply_retention(root: Path, now: datetime, max_total_bytes: int) -> dict[str, int]:
     """Delete expired terminal sessions, then oldest terminal sessions over quota.
 
@@ -742,19 +766,9 @@ def apply_retention(root: Path, now: datetime, max_total_bytes: int) -> dict[str
     result = {"expired": 0, "quota": 0, "kept": 0}
     if not root.is_dir():
         return result
-    candidates = []
-    for directory in sorted(root.iterdir()):
-        try:
-            uuid.UUID(directory.name, version=4)
-            manifest = load_manifest(directory / "manifest.json")
-        except (ValueError, OSError):
-            continue
-        if manifest["state"] not in _TERMINAL or manifest["retention"]["legalHold"]:
-            continue
-        candidates.append((manifest["closedAt"], directory, manifest["retention"]["deleteAfter"]))
     current = _iso(now)
     remaining = []
-    for closed_at, directory, delete_after in sorted(candidates):
+    for _closed_at, directory, delete_after in sorted(_terminal_sessions(root)):
         if delete_after <= current:
             shutil.rmtree(directory)
             result["expired"] += 1
@@ -766,4 +780,47 @@ def apply_retention(root: Path, now: datetime, max_total_bytes: int) -> dict[str
         shutil.rmtree(directory)
         result["quota"] += 1
     result["kept"] = sum(1 for _ in root.iterdir())
+    return result
+
+
+def _program_roots(shared_root: Path) -> list[Path]:
+    if not shared_root.is_dir():
+        return []
+    return [child for child in sorted(shared_root.iterdir()) if child.is_dir()]
+
+
+def shared_usage(shared_root: Path) -> int:
+    """Bytes held by capture sessions of every program under `shared_root`."""
+
+    return sum(usage(root) for root in _program_roots(shared_root))
+
+
+def apply_shared_retention(shared_root: Path, now: datetime, max_total_bytes: int) -> dict[str, int]:
+    """The same bounds as apply_retention, across every program's sessions under `shared_root`.
+
+    Expired sessions go first. Then the oldest terminal session of any program
+    is deleted until the total is within the quota, so one busy program can
+    evict another program's oldest recording, and never one that is still
+    running or on legal hold.
+    """
+
+    result = {"expired": 0, "quota": 0, "kept": 0}
+    roots = _program_roots(shared_root)
+    if not roots:
+        return result
+    candidates = sorted(item for root in roots for item in _terminal_sessions(root))
+    current = _iso(now)
+    remaining = []
+    for _closed_at, directory, delete_after in candidates:
+        if delete_after <= current:
+            shutil.rmtree(directory)
+            result["expired"] += 1
+        else:
+            remaining.append(directory)
+    for directory in remaining:
+        if shared_usage(shared_root) <= max_total_bytes:
+            break
+        shutil.rmtree(directory)
+        result["quota"] += 1
+    result["kept"] = sum(1 for root in _program_roots(shared_root) for _ in root.iterdir())
     return result
