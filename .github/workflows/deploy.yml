@@ -36,17 +36,12 @@ on:
         type: choice
         options: [ssh, kubernetes]
         default: ssh
-  # The deploy waits for Croccante CI. It runs only when that CI run concluded success for a push to
-  # main, and it ships the commit CI verified (its head_sha), never the default branch tip (croccante#48-2).
-  workflow_run:
-    workflows: ['Croccante CI']
-    types: [completed]
 
 env:
   REGISTRY: ghcr.io
   IMAGE:    ghcr.io/${{ github.repository }}
-  # The commit CI verified. A workflow_run carries it as its head; a push or a dispatch uses github.sha.
-  SHIP_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+  # The commit that started this run. CI is switched off, so nothing waits for it.
+  SHIP_SHA: ${{ github.sha }}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -56,14 +51,7 @@ jobs:
   # ── 1. Build & push image to GHCR ─────────────────────────────────────────
   build:
     name: Build & push
-    # A push runs this workflow but builds nothing; the build waits for Croccante CI (workflow_run).
-    # A manual dispatch builds as before. A CI run builds only when it concluded success for a push to main.
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'workflow_run' &&
-        github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.event == 'push' &&
-        github.event.workflow_run.head_branch == 'main')
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -141,17 +129,12 @@ jobs:
   deploy:
     name: Deploy
     needs: build
-    # Deploys only a CI-verified commit that shipped: a manual dispatch, or a CI run that concluded success
-    # for a push to main. A failing CI run, a pull request run and a bare push never deploy.
+    # Deploys a commit that shipped: a manual dispatch, or a push to main that changed a shipped file.
     # A manual dispatch with target=kubernetes skips this SSH job and runs deploy-kubernetes instead.
     if: >-
       needs.build.result == 'success' &&
       needs.build.outputs.shipped == 'true' &&
-      (github.event_name == 'workflow_dispatch' ||
-        (github.event_name == 'workflow_run' &&
-          github.event.workflow_run.conclusion == 'success' &&
-          github.event.workflow_run.event == 'push' &&
-          github.event.workflow_run.head_branch == 'main')) &&
+      (github.event_name == 'workflow_dispatch' || github.event_name == 'push') &&
       (github.event_name != 'workflow_dispatch' || github.event.inputs.target != 'kubernetes')
     runs-on: ubuntu-latest
     # Configure this environment in repo settings to gate deploys behind a

@@ -183,8 +183,8 @@ runner (the Helix API is LAN-only). It pins the image by digest with `kustomize
 edit set image`, applies `deploy/k8s/overlays/helix` with the `production`
 KUBECONFIG, and then waits for `kubectl argo rollouts status croccante -n
 croccante`. It runs only when a manual `workflow_dispatch` sets input
-`target=kubernetes`. The default `target=ssh` keeps the SSH path, and push and
-`workflow_run` deploys always take it. The SSH path stays selectable until the
+`target=kubernetes`. The default `target=ssh` keeps the SSH path, and push
+deploys always take it. The SSH path stays selectable until the
 first Kubernetes deploy is green. The Kubernetes target is not green until the
 class 3 ruling is implemented, because the pods exit at start without the control
 token. Promotion is never automatic: run `kubectl argo rollouts promote` yourself.

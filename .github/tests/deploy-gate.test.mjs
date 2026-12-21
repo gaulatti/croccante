@@ -6,43 +6,25 @@ import {allowed} from './workflow-expressions.mjs';
 
 // Parses the real deploy.yml and evaluates its gates with GitHub's expression engine (croccante#48-2).
 const deploy = parse(readFileSync(new URL('../workflows/deploy.yml', import.meta.url), 'utf8'));
-const SHA = 'a'.repeat(40);
 
-// The workflow_run context a Croccante CI completion produces, or the dispatch / push context.
-function context({event = 'workflow_run', conclusion = 'success', runEvent = 'push', branch = 'main', shipped = 'true', build = 'success'} = {}) {
-  const github = {event_name: event, event: {}};
-  if (event === 'workflow_run') {
-    github.event = {workflow_run: {conclusion, event: runEvent, head_branch: branch, head_sha: SHA}};
-  }
-  return {github, needs: {build: {result: build, outputs: {shipped, digest: `sha256:${'b'.repeat(64)}`}}}};
+// The push or dispatch context.
+function context({event = 'push', shipped = 'true', build = 'success'} = {}) {
+  return {github: {event_name: event, event: {}}, needs: {build: {result: build, outputs: {shipped, digest: `sha256:${'b'.repeat(64)}`}}}};
 }
 
 const gates = {build: deploy.jobs.build.if, deploy: deploy.jobs.deploy.if};
 const evaluate = (job, options) => allowed(gates[job], context(options), {success: true});
 
-test('a green CI run of a push to main builds and deploys the shipped commit', () => {
+test('a push to main builds and deploys the shipped commit without waiting for CI', () => {
   assert.equal(evaluate('build', {}), true);
   assert.equal(evaluate('deploy', {}), true);
 });
 
-test('a failing CI run produces no build and no deploy', () => {
-  for (const conclusion of ['failure', 'cancelled', 'timed_out', 'action_required']) {
-    assert.equal(evaluate('build', {conclusion}), false, conclusion);
-    assert.equal(evaluate('deploy', {conclusion}), false, conclusion);
+test('any other event never builds or deploys', () => {
+  for (const event of ['pull_request', 'workflow_run', 'issue_comment']) {
+    assert.equal(evaluate('build', {event}), false, event);
+    assert.equal(evaluate('deploy', {event}), false, event);
   }
-});
-
-test('a CI run of a pull request, or of a branch other than main, never deploys', () => {
-  assert.equal(evaluate('deploy', {runEvent: 'pull_request'}), false);
-  assert.equal(evaluate('build', {runEvent: 'pull_request'}), false);
-  assert.equal(evaluate('deploy', {branch: 'feature/x'}), false);
-  assert.equal(evaluate('build', {branch: 'feature/x'}), false);
-});
-
-test('a push event on its own never builds or deploys; only the CI completion gates a deploy', () => {
-  const push = {github: {event_name: 'push', event: {}}, needs: {build: {result: 'skipped', outputs: {}}}};
-  assert.equal(allowed(gates.build, push), false);
-  assert.equal(allowed(gates.deploy, push), false);
 });
 
 test('a manual dispatch builds and deploys', () => {
@@ -51,7 +33,7 @@ test('a manual dispatch builds and deploys', () => {
   assert.equal(allowed(gates.deploy, dispatch), true);
 });
 
-test('a CI-verified commit that changes nothing shipped builds the decision but deploys nothing', () => {
+test('a commit that changes nothing shipped builds the decision but deploys nothing', () => {
   assert.equal(evaluate('build', {shipped: 'false'}), true);
   assert.equal(evaluate('deploy', {shipped: 'false'}), false);
 });
@@ -60,9 +42,8 @@ test('a failed build never deploys', () => {
   assert.equal(evaluate('deploy', {build: 'failure'}), false);
 });
 
-test('the workflow_run trigger names Croccante CI and the completed event, and push and dispatch are unchanged', () => {
-  assert.deepEqual(deploy.on.workflow_run, {workflows: ['Croccante CI'], types: ['completed']});
-  assert.ok(Object.hasOwn(deploy.on, 'workflow_dispatch'));
+test('only a push to main and a dispatch start the workflow', () => {
+  assert.deepEqual(Object.keys(deploy.on).sort(), ['push', 'workflow_dispatch']);
   assert.deepEqual(deploy.on.push.branches, ['main']);
   assert.equal(deploy.on.push.paths.length, 17);
 });
