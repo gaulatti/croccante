@@ -116,6 +116,113 @@ not automated by the workflow.
 Source evidence cannot stand in for the host evidence above: items 2 to 6 need
 a deploy to have actually run against the production host.
 
+## Kubernetes Rollout (croccante#51-2)
+
+The Helix production relay is a blue/green Argo Rollout in namespace `croccante`.
+Manifests live under `deploy/k8s/`: `base` holds the resources, and the overlays
+`helix` (production) and `cumulus-emergency` (cold standby) reuse them.
+
+**Status: manual-only.** The relay refuses to start without a control token
+(`entrypoint.sh:16-20`). The control-token and handover-token mounts, the
+pre- and post-promotion analysis Jobs and their export orchestration are not in
+these manifests. They wait for the class 3 owner ruling. Until that ruling is
+implemented, pods exit at start and the Kubernetes target is not green. Keep the
+SSH deploy as the default until the first Kubernetes deploy is green.
+
+### Layout
+
+| Object | Purpose |
+|--------|---------|
+| `Rollout/croccante` | blueGreen: `activeService` `croccante-ingest`, `previewService` `croccante-preview`, `autoPromotionEnabled: false`, `scaleDownDelaySeconds: 120`. One pod per colour. |
+| `Service/croccante-ingest` | NodePort `31935` to `1935`. The active colour. Host nginx `stream.d` maps public 1935 to it (owner step). |
+| `Service/croccante-preview` | ClusterIP `1935` and `8081`. The preview colour. |
+| `NetworkPolicy/croccante-relay` | Ingress `1935` from `192.168.0.0/16` only; no ingress to `8081`; any egress. |
+| `ExternalSecret/croccante-aws` | From the `aws-sm` ClusterSecretStore, `k8s/croccante/aws-credentials`, into Secret `croccante-aws-credentials`. |
+| `PersistentVolumeClaim/croccante-fillers` | local-path, 5Gi, mounted read-only into both colours. |
+| Ephemeral claims | `state` (1Gi) and `as-aired` (10Gi) per pod. They are removed with the pod. |
+
+Quota: two colours up use 1 CPU and 2Gi of requests, and 5 PVCs. That is within
+`requests.cpu 4`, `requests.memory 8Gi` and 10 PVCs. Each container limit is
+2 CPU and 2Gi. `test/test_k8s_rollout_contract.py` checks these numbers.
+
+Once a colour is scaled down, its `state` and `as-aired` are gone with its pod.
+Session state moves between colours only through the handover export, which is
+blocked on the class 3 ruling. Copy as-aired off the pod before retiring it if
+it must persist. That copy-off is an owner decision.
+
+### Before the first deploy (owner steps)
+
+1. Store the AWS credentials file as the plain string at
+   `k8s/croccante/aws-credentials` in Secrets Manager. The `aws-sm` store reads
+   `k8s/*`. Confirm the store is Ready.
+2. Confirm the renderer address range. The NetworkPolicy assumes `192.168.0.0/16`.
+3. Map public 1935 to NodePort `31935` in host nginx `stream.d`.
+
+### Deploy
+
+The `deploy-kubernetes` job in `.github/workflows/deploy.yml` runs on the `helix-deploy`
+runner (the Helix API is LAN-only). It pins the image by digest with `kustomize
+edit set image`, applies `deploy/k8s/overlays/helix` with the `production`
+KUBECONFIG, and then waits for `kubectl argo rollouts status croccante -n
+croccante`. It runs only when a manual `workflow_dispatch` sets input
+`target=kubernetes`. The default `target=ssh` keeps the SSH path, and push and
+`workflow_run` deploys always take it. The SSH path stays selectable until the
+first Kubernetes deploy is green. The Kubernetes target is not green until the
+class 3 ruling is implemented, because the pods exit at start without the control
+token. Promotion is never automatic: run `kubectl argo rollouts promote` yourself.
+
+Check the state at any time:
+
+```bash
+kubectl argo rollouts get rollout croccante -n croccante
+```
+
+### Promote
+
+The preview colour is ready when `get rollout` shows it `Paused` with the new
+image. Promotion is manual: `autoPromotionEnabled` is false. Promotion switches
+`croccante-ingest` to the new colour, and renderers reconnect to it.
+
+```bash
+kubectl argo rollouts promote croccante -n croccante
+```
+
+Until the class 3 handover is implemented, promotion moves the publisher and
+carries no session state. Check that the new colour shows the programs you
+expect before you promote.
+
+### Abort
+
+Abort before promotion, or on a failed preview. The preview colour is scaled
+down and the active colour keeps relaying.
+
+```bash
+kubectl argo rollouts abort croccante -n croccante
+```
+
+### Undo
+
+Undo returns to the previous ReplicaSet. The previous colour is kept for
+`scaleDownDelaySeconds` (120 s) after promotion. Undo inside that window is a
+switch back. Undo after it scales the previous ReplicaSet up again, as a fresh
+pod with empty `state` and `as-aired`.
+
+```bash
+kubectl argo rollouts undo croccante -n croccante
+```
+
+### Emergency failover to Cumulus
+
+Cumulus is a cold standby. It is started by hand and DNS is switched by hand. It
+is never a second live copy, so never run it while Helix is serving.
+
+1. The owner decides that Helix cannot be restored, and records the decision.
+2. Start the standby on Cumulus with `deploy/k8s/overlays/cumulus-emergency`
+   at the last healthy image digest. That is a manual step.
+3. Confirm the pods are Ready. They also need the class 3 ruling in place.
+4. Switch DNS to Cumulus. This is a manual step.
+5. When Helix is restored: switch DNS back, then stop the Cumulus standby.
+
 ## Blue/green relay (croccante#49-2)
 
 The relay runs as two colours, `croccante-blue` and `croccante-green`, behind a

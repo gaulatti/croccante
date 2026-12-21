@@ -27,6 +27,15 @@ on:
       - 'filler_store.py'
       - 'relay_metrics.py'
   workflow_dispatch:
+    inputs:
+      target:
+        description: >-
+          Where to deploy the verified commit. ssh (the default) is the SSH docker run path. kubernetes applies
+          deploy/k8s/overlays/helix to the Helix blue/green Rollout (croccante#51-2). ssh stays selectable until the
+          first Kubernetes deploy is green.
+        type: choice
+        options: [ssh, kubernetes]
+        default: ssh
   # The deploy waits for Croccante CI. It runs only when that CI run concluded success for a push to
   # main, and it ships the commit CI verified (its head_sha), never the default branch tip (croccante#48-2).
   workflow_run:
@@ -134,6 +143,7 @@ jobs:
     needs: build
     # Deploys only a CI-verified commit that shipped: a manual dispatch, or a CI run that concluded success
     # for a push to main. A failing CI run, a pull request run and a bare push never deploy.
+    # A manual dispatch with target=kubernetes skips this SSH job and runs deploy-kubernetes instead.
     if: >-
       needs.build.result == 'success' &&
       needs.build.outputs.shipped == 'true' &&
@@ -141,7 +151,8 @@ jobs:
         (github.event_name == 'workflow_run' &&
           github.event.workflow_run.conclusion == 'success' &&
           github.event.workflow_run.event == 'push' &&
-          github.event.workflow_run.head_branch == 'main'))
+          github.event.workflow_run.head_branch == 'main')) &&
+      (github.event_name != 'workflow_dispatch' || github.event.inputs.target != 'kubernetes')
     runs-on: ubuntu-latest
     # Configure this environment in repo settings to gate deploys behind a
     # manual approval. Deploying interrupts a live broadcast for a few seconds.
@@ -292,3 +303,81 @@ jobs:
             docker image prune -f >/dev/null
             step "deploy finished: croccante is healthy on $IMAGE_REF"
             '
+
+  # ── 3. Deploy to Helix: blue/green Argo Rollout (croccante#51-2) ───────────
+  # Manual only: workflow_dispatch with target=kubernetes. The Rollout's pods exit at start until the class 3
+  # owner ruling provides the control token (entrypoint.sh:16-20), so this target is not green yet.
+  # The Helix API is LAN-only, so the job runs on the self-hosted helix-deploy pool, not ubuntu-latest.
+  # Promotion is manual (autoPromotionEnabled: false): this job never promotes.
+  deploy-kubernetes:
+    name: Deploy to Helix (Kubernetes)
+    needs: build
+    if: >-
+      needs.build.result == 'success' &&
+      needs.build.outputs.shipped == 'true' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.inputs.target == 'kubernetes'
+    runs-on: helix-deploy
+    timeout-minutes: 30
+    environment: production
+    concurrency:
+      group: croccante-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout the verified commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHIP_SHA }}
+          persist-credentials: false
+
+      # Pinned versions. The runner's kubectl is used as-is; its version is not checked here.
+      - name: Install pinned kustomize and the Argo Rollouts plugin
+        env:
+          KUSTOMIZE_VERSION: v5.4.3
+          ARGO_ROLLOUTS_VERSION: v1.11.0
+        run: |
+          set -eu
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          curl -fsSL -o "$RUNNER_TEMP/kustomize.tar.gz" "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F${KUSTOMIZE_VERSION}/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz"
+          tar -xzf "$RUNNER_TEMP/kustomize.tar.gz" -C "$bin" kustomize
+          curl -fsSL -o "$bin/kubectl-argo-rollouts" "https://github.com/argoproj/argo-rollouts/releases/download/${ARGO_ROLLOUTS_VERSION}/kubectl-argo-rollouts-linux-amd64"
+          chmod +x "$bin/kustomize" "$bin/kubectl-argo-rollouts"
+          rm -f "$RUNNER_TEMP/kustomize.tar.gz"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      # The production KUBECONFIG lives only in this job's file, removed by the last step.
+      - name: Write the production KUBECONFIG
+        env:
+          KUBECONFIG_CONTENT: ${{ secrets.KUBECONFIG }}
+        run: |
+          set -eu
+          test -n "$KUBECONFIG_CONTENT" || { echo "::error::the production KUBECONFIG secret is empty"; exit 1; }
+          umask 077
+          printf '%s\n' "$KUBECONFIG_CONTENT" > "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+
+      # Pin the image by digest: the Rollout runs exactly the image the build job pushed.
+      - name: Pin the helix overlay to the built image digest
+        working-directory: deploy/k8s/overlays/helix
+        env:
+          IMAGE: ${{ env.IMAGE }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -eu
+          test -n "$DIGEST" || { echo "::error::the build produced no image digest"; exit 1; }
+          kustomize edit set image "ghcr.io/gaulatti/croccante=${IMAGE}@${DIGEST}"
+
+      - name: Apply the helix overlay
+        run: kubectl apply -k deploy/k8s/overlays/helix
+
+      # With autoPromotionEnabled: false, promotion is a manual kubectl argo rollouts promote (docs/operations.md).
+      - name: Wait for the Rollout status
+        run: timeout 900 kubectl argo rollouts status croccante -n croccante
+
+      - name: Remove the KUBECONFIG file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/kubeconfig"

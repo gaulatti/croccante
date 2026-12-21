@@ -1,0 +1,12 @@
+# Cumulus cold standby: the base plus a site label. It is started by hand in an emergency
+# and is never a second live copy (owner decision; see docs/operations.md).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: croccante
+resources:
+  - ../../base
+labels:
+  - pairs:
+      site: cumulus-emergency
+    includeSelectors: false
+    includeTemplates: false

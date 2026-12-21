@@ -1,0 +1,40 @@
+# Active Service: renderers reach the relay on the node's 31935 (host nginx stream.d maps
+# public 1935 to it, an owner step). Argo Rollouts points its selector at the active colour.
+apiVersion: v1
+kind: Service
+metadata:
+  name: croccante-ingest
+  labels:
+    app: croccante
+spec:
+  type: NodePort
+  selector:
+    app: croccante
+  ports:
+    - name: rtmp
+      protocol: TCP
+      port: 1935
+      targetPort: 1935
+      nodePort: 31935
+---
+# Preview Service: internal. Argo Rollouts points its selector at the preview colour.
+# Port 8081 (control API) is exposed to the cluster only; NetworkPolicy admits no ingress to it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: croccante-preview
+  labels:
+    app: croccante
+spec:
+  type: ClusterIP
+  selector:
+    app: croccante
+  ports:
+    - name: rtmp
+      protocol: TCP
+      port: 1935
+      targetPort: 1935
+    - name: control
+      protocol: TCP
+      port: 8081
+      targetPort: 8081

@@ -1,0 +1,15 @@
+# Shared filler versions, written outside this manifest and mounted read-only into both colours.
+# Per-pod state and as-aired are ephemeral claims in rollout.yaml, not listed here.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: croccante-fillers
+  labels:
+    app: croccante
+spec:
+  storageClassName: local-path
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi

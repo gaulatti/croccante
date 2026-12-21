@@ -1,0 +1,24 @@
+# The namespace is default-deny (platform fact); this policy opens what the relay needs.
+# Ingress: RTMP 1935 from the LAN renderers only. No ingress to 8081 (the control API).
+# Egress: any, for destinations and AWS Secrets Manager (DNS is also allowed by allow-dns).
+# The renderer range 192.168.0.0/16 is an assumption, to be confirmed by the owner before apply.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: croccante-relay
+spec:
+  podSelector:
+    matchLabels:
+      app: croccante
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 1935
+  egress:
+    - {}
