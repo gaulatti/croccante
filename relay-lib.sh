@@ -1,8 +1,8 @@
 #!/bin/sh
 # Shared helpers for the relay scripts. Sourced, not executed.
 #
-# Every program owns $STATE_DIR/programs/<programId>/ and nothing outside it.
-# Call use_program <programId> before reading any program path below.
+# Every stream owns $STATE_DIR/programs/<streamId>/ and nothing outside it.
+# Call use_program <streamId> before reading any stream path below.
 
 # Root-owned. Destination URLs, pid files and supervisor state live here so a
 # compromised ingest client cannot rewrite where the stream is being sent.
@@ -16,8 +16,8 @@ use_program() {
     case "${1:-}" in
         ''|*[!A-Za-z0-9._-]*|.*) echo "invalid program identifier" >&2; return 1 ;;
     esac
-    PROGRAM_ID="$1"
-    PROGRAM_DIR="$PROGRAMS_DIR/$PROGRAM_ID"
+    STREAM_ID="$1"
+    PROGRAM_DIR="$PROGRAMS_DIR/$STREAM_ID"
     # Written by the control server when nginx admits a publisher: its
     # application name. The stream name is the program identifier itself.
     PUBLISHER_FILE="$PROGRAM_DIR/publisher"
@@ -32,7 +32,7 @@ use_program() {
 
 active_filler_file() {
     _version=$(cat "$ACTIVE_FILLER_VERSION_FILE" 2>/dev/null) || return 1
-    _program_hash=$(printf '%s' "${PROGRAM_ID:?}" | sha256sum | cut -d ' ' -f1)
+    _program_hash=$(printf '%s' "${STREAM_ID:?}" | sha256sum | cut -d ' ' -f1)
     _file="$FILLER_STORE_DIR/$_program_hash/$_version/filler.flv"
     [ -s "$_file" ] || return 1
     printf '%s\n' "$_file"

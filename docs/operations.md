@@ -18,6 +18,11 @@ install -m 600 /secure/input/croccante-control-token /opt/croccante/control-toke
 # 3. If this host has no workload role, install the dedicated Croccante AWS
 # credential. Its IAM principal must have only the policy described below.
 install -m 600 /secure/input/croccante-aws-credentials /opt/croccante/aws-credentials
+
+# 4. A personal access token narrowed to condell:stream:admin, minted in Pompeii
+# for the deploy gate (croccante#50-4). It lists every stream; it cannot apply,
+# stop or publish.
+install -m 600 /secure/input/croccante-condell-admin-token /opt/croccante/condell-admin-token
 ```
 
 No manual `docker login` is needed on the server. The deploy workflow logs in
@@ -31,9 +36,22 @@ with its own short-lived token and logs out again when the step ends.
 | `SERVER_USER`            | SSH user                                    |
 | `SERVER_SSH_KEY`         | Private SSH key (no passphrase)             |
 
-The deploy job also reads two repository **variables**, `PROGRAM_ID` and
-`AWS_REGION`, and fails before touching the running container if either is
-empty. The runtime itself no longer needs `PROGRAM_ID`; the deploy workflow still checks it until that workflow change lands separately. All three secrets and both variables must exist before the first deploy.
+The deploy job reads one required repository **variable**, `AWS_REGION`, and
+one optional variable, `CONDELL_AUTHORIZER_URL` (the condell Authorizer, Pompeii's
+`Authorize`; empty means the image default). No program identifier is involved:
+Croccante keeps no list of programs (croccante#50).
+
+Before it touches anything, the deploy's preflight checks the host files and
+prints the name of **every** missing one, not only the first:
+
+| Host file | Used for |
+|---|---|
+| `/opt/croccante/control-token` | the private control API (the `/v1/programs` adapter) |
+| `/opt/croccante/aws-credentials` | `keyRef` targets and legacy destinations (Secrets Manager) |
+| `/opt/croccante/condell-admin-token` | the on-air gate: a PAT with `condell:stream:admin` |
+
+All three secrets, `AWS_REGION` and the three host files must exist before the
+first deploy.
 A run that reports `missing server host` stopped before any host operation:
 the configuration is absent, nothing on the server changed.
 
@@ -246,7 +264,9 @@ a restart. A stopped colour is therefore started and re-imported by a manual
 cutover or rollback before the front is moved to it.
 
 Commands (`deploy/bluegreen.sh`; run from the repository on the host, with
-`PROGRAM_ID`, `AWS_REGION`, `BG_FILLER_VERSION` and `BG_SELECTION_FILE` set):
+`BG_STREAM_ID` (the stream the colours carry through the `/v1/programs` adapter),
+`AWS_REGION`, `BG_FILLER_VERSION` and `BG_SELECTION_FILE` set; the preflight names
+every missing one):
 
 ```bash
 deploy/bluegreen.sh status               # active colour, each colour, the front
@@ -376,7 +396,7 @@ Alana supplies the mounted bearer token and the exact configured program ID.
 | Method and path | Purpose |
 |-----------------|---------|
 | `GET /v1/programs/{programId}/session` | Authoritative requested/actual state, session timestamps, publisher presence, mode, destination health, and last command result. |
-| `GET /v1/programs/{programId}/on-air` | Read-only deploy gate (croccante#39): `onAir`, `safeToReplace`, `mode`. Safe only in `idle` or `waiting-for-publisher`; `live`, `filler`, `stopping` and `failed` mean an output may still carry picture, so a deploy must defer. |
+| `GET /v1/programs/{programId}/on-air` | Read-only on-air state of one adapter program (croccante#39): `onAir`, `safeToReplace`, `mode`. The deploy no longer reads it: its gate is `condell_gate.py`, which calls condell `List` with `all_holders` and defers while any stream is `live`, `standby` or `failed` (croccante#50-4). |
 | `POST /v1/programs/{programId}/session/start` | Open or idempotently retain the session. |
 | `POST /v1/programs/{programId}/session/stop` | End all public destination sessions and return to idle. |
 | `PUT /v1/programs/{programId}/destinations/{version}` | While stopped, idempotently resolve and validate an exact destination selection without retaining the resolved URLs. |
@@ -518,19 +538,69 @@ themselves; Croccante does not reconnect on their behalf.
 
 Outcomes are counted in `croccante_handover_total` (see Prometheus metrics).
 
-## Publishing to a program
+## condell v1 StreamControl (distribute role)
 
-Each program has its own stream name and publish token:
+Croccante serves `condell.v1.StreamControl` (`Capabilities`, `Apply`, `Get`,
+`List`, `Stop`) over gRPC on `CONDELL_GRPC_BIND` (default `127.0.0.1:50051`, not
+published by the image), as pinned in gaulatti/condell#1. Every call carries
+`authorization: Bearer <PAT>` and is authorized through the Authorizer at
+`CONDELL_AUTHORIZER_URL` with one `condell:stream:*` permission; decisions are
+cached for at most 30 seconds, and an unreachable Authorizer refuses new actions
+(`UNAVAILABLE authorizer-unavailable`) while live streams keep flowing.
 
-- publish URL: `rtmp://<host>:1935/ingest/<programId>`, with the program's token
-  passed as the `token` argument;
-- token: the `token` field of the Secrets Manager secret
-  `croccante/programs/<programId>/publish-token` (stage `AWSCURRENT`);
-- limit: `CROCCANTE_MAX_PROGRAMS` (default 16). A program beyond the limit is
-  refused with `409`.
+- **Streams exist only as live orders.** An order expires unless it is re-applied
+  before `lease_seconds` (30..3600) runs out; expiry reports `expired`, releases
+  the claim and stops the outputs, but a connected publisher with a valid key is
+  not cut. Nothing is durable: after a restart `List` is empty and the clients
+  re-apply. Leftover runtime directories, and session records an older image
+  left under `CROCCANTE_STATE_DIR/programs/`, are removed at start.
+- **Holder, fencing and outputs guard** (condell#1 rules 2, 3 and 6). The first
+  accepted `Apply` makes the caller's principal the holder; another principal gets
+  `FAILED_PRECONDITION stream-claimed` unless it holds `condell:stream:takeover`.
+  A lower `generation` is `stale-generation`; the same generation with a different
+  order is `generation-conflict`.
+- **Targets.** Each output is `url` + `key` or `url` + `keyRef` (Secrets Manager,
+  resolved by Croccante with the destination payload contract). One supervisor
+  runs per `(streamId, targetId)`. A failing target does not stop the others; its
+  `lastError` says why and never contains a key.
+- **Capacity.** `maxStreams` is `CROCCANTE_MAX_PROGRAMS` (default 16).
 
-The `live` application is an alias for one release. It accepts the same program
-and token, so an existing publisher keeps working until it moves to `ingest`.
+## Publishing to a stream
+
+- publish URL: `rtmp://<host>:1935/ingest/<streamId>?key=<PAT>`; in OBS the
+  stream key is `<streamId>?key=<PAT>`;
+- the key is a personal access token narrowed to `condell:stream:publish`,
+  checked through the Authorizer (croccante#50-2). There is no per-program
+  publish secret any more;
+- while an order is live only its holder's principal (or `takeover`) may
+  publish; with no order the first authorized publisher holds the stream while
+  connected. A second publisher is refused unless the holder raised the order's
+  generation, or it holds `takeover`.
+
+The `live` application is an alias for one release, on the same rules.
+
+### `/v1/programs` adapter (one release)
+
+The `/v1/programs/{programId}/...` routes keep working for Alana: each call binds
+the program to principal `legacy-alana` (a service-account PAT) and renews a
+120-second lease, so the stream shows in `List` with that holder. A condell order
+from another principal for the same id gets `stream-claimed`, and a `/v1/programs`
+call for a stream another principal holds gets `409`. Alana publishes with a
+`legacy-alana` PAT. The adapter is removed by the condell#1 closer.
+
+### Promotion checks (never run by CI or deploy)
+
+Per the fleet CI/CD standard (leonardo:docs/ci-cd-standard.md), CI runs only
+mocked unit tests (`test/test_condell_unit.py`). The Tier 2 proof
+(`test/integration/test_condell_tier2_int.py`: ffmpeg into Croccante, one order
+with two targets, both sinks receive signal and both report `live`) and the
+anti-seizure conformance cases (`test/integration/test_condell_conformance_int.py`)
+are kept in the repository and run by hand against a built image:
+
+```bash
+CONDELL_IMAGE=ghcr.io/<owner>/croccante:<sha> \
+  python3 -m unittest discover -s test/integration -p 'test_condell_*_int.py'
+```
 
 ## MCP endpoint settings
 
@@ -647,9 +717,10 @@ docker exec croccante sh -c 'ls /run/croccante/programs/*/publisher'
 ```
 
 No marker means the publish was refused. Check that the publisher uses the
-`ingest` (or `live`) application, that the stream name is the program's ID, and
-that its token matches the program's `publish-token` secret. Do not widen the
-boundary as a workaround.
+`ingest` (or `live`) application, that the stream name is the stream id, and
+that its `key` is a PAT the Authorizer allows `condell:stream:publish` for the
+stream's holder. The refusal reason is in the audit line (`[condell] ...`) of the
+container log, never with the key. Do not widen the boundary as a workaround.
 
 ### Complete filler profile rollout
 

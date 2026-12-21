@@ -34,6 +34,7 @@ from urllib.parse import urlencode
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import condell_fakes
 import destination_runtime
 import relay_metrics
 from destination_store import DestinationError
@@ -48,13 +49,13 @@ SELECTION = {
     "version": "destinations-v1",
     "destinations": [{"id": "sink-a", "secretId": "secret-a", "versionId": "version-a"}],
 }
+# Publishers present personal access tokens narrowed to condell:stream:publish (croccante#50-2),
+# answered by a fake Authorizer built from the condell#1 PAT vectors. No per-program secret exists.
 PUBLISH_TOKENS = {
-    "program-a": "fictional-publish-token-A",
-    "program-b": "fictional-publish-token-B",
+    "program-a": condell_fakes.OBS,
+    "program-b": condell_fakes.PUBLISHING_CONTROLLER,
 }
 SECRETS = {
-    # Publish tokens live beside destination secrets, under the same fictional provider.
-    **{f"croccante/programs/{name}/publish-token": {"AWSCURRENT": {"token": token}} for name, token in PUBLISH_TOKENS.items()},
     "secret-a": {
         "version-a": {"scheme": "rtmp", "host": "ingest.example", "application": "live", "streamKey": "fictional-key-a"},
         "bad-payload": {"scheme": "gopher", "host": "ingest.example", "application": "live", "streamKey": "fictional-key-c"},
@@ -148,6 +149,9 @@ class ControlServerCase(unittest.TestCase):
         # explicit non-production configuration stays in place for the test.
         stack.enter_context(patch.dict(os.environ, environment, clear=False))
         self.cs = load_server(environment)
+        # Every Authorize goes to a fake: no unit test reaches a real Authorizer.
+        self.authorizer = condell_fakes.FakeAuthorizer()
+        self.cs.ENGINE._authorizer = self.authorizer
         # One program, created the way a first authenticated PUT creates it.
         self.cs.REGISTRY.create(PROGRAM)
         self.program = self.cs.REGISTRY.get(PROGRAM)
@@ -1175,7 +1179,7 @@ class PublishAuthTest(ControlServerCase):
         """Make program-b a known program, as a first authenticated PUT would."""
         self.cs.REGISTRY.create("program-b")
 
-    def test_the_program_token_admits_a_publisher_and_records_it(self) -> None:
+    def test_a_publish_pat_admits_a_publisher_and_records_it(self) -> None:
         self.assertEqual(self.publish_auth("program-a", "ingest", PUBLISH_TOKENS["program-a"]), 200)
         self.assertEqual((self.state / "publisher").read_text().strip(), "ingest")
         self.assertTrue((self.state / "publisher.seen").exists())
@@ -1186,18 +1190,24 @@ class PublishAuthTest(ControlServerCase):
         self.assertEqual(self.publish_auth("program-a", "live", PUBLISH_TOKENS["program-a"]), 200)
         self.assertEqual((self.state / "publisher").read_text().strip(), "live")
 
-    def test_a_wrong_missing_or_foreign_token_is_refused_with_403(self) -> None:
+    def test_a_wrong_missing_or_not_publish_token_is_refused_with_403(self) -> None:
         self.second_program()
-        for token in ("private-wrong-token", None, PUBLISH_TOKENS["program-b"]):
+        # The controller PAT is valid but not narrowed to condell:stream:publish (rule 1).
+        for token in ("private-wrong-token", None, condell_fakes.CONTROLLER):
             with self.subTest(token=token):
                 self.assertEqual(self.publish_auth("program-a", "ingest", token), 403)
                 self.assertFalse((self.state / "publisher").exists())
         self.assertEqual(self.cs.PUBLISH_METRICS["refused"], 3)
         self.assertNotIn("private-wrong-token", self.output.getvalue())
 
-    def test_an_unknown_program_is_refused_even_with_some_token(self) -> None:
-        self.assertEqual(self.publish_auth("program-zz", "ingest", PUBLISH_TOKENS["program-a"]), 403)
+    def test_an_unknown_stream_needs_a_publish_pat_and_its_first_publisher_holds_it(self) -> None:
+        # condell#1 rule 5, tier 1: with no order, the first authorized publisher holds the stream while
+        # connected. A token without condell:stream:publish creates nothing.
+        self.assertEqual(self.publish_auth("program-zz", "ingest", condell_fakes.CONTROLLER), 403)
         self.assertFalse((self.state_root / "programs" / "program-zz").exists())
+        self.assertEqual(self.publish_auth("program-zz", "ingest", PUBLISH_TOKENS["program-a"]), 200)
+        # A second publisher of another principal is refused (rule 4).
+        self.assertEqual(self.publish_auth("program-zz", "ingest", PUBLISH_TOKENS["program-b"]), 403)
 
     def test_an_application_other_than_ingest_or_live_is_refused(self) -> None:
         self.assertEqual(self.publish_auth("program-a", "other", PUBLISH_TOKENS["program-a"]), 403)
@@ -1219,6 +1229,14 @@ class PublishAuthTest(ControlServerCase):
         self.assertFalse((self.state / "publisher").exists())
         self.assertEqual(read_text_of(other.publisher_file), "ingest")
         self.assertEqual(self.cs.PUBLISH_METRICS["ended"], 2)
+
+    def test_releasing_another_applications_publisher_leaves_the_recorded_one(self) -> None:
+        # The engine already ignores a mismatched publish-done; the runtime guard keeps the file too.
+        self.cs.admit_publisher(PROGRAM, "ingest")
+        self.cs.release_publisher(PROGRAM, "live")
+        self.assertEqual(read_text_of(self.program.publisher_file), "ingest")
+        self.cs.release_publisher(PROGRAM, "ingest")
+        self.assertFalse(self.program.publisher_file.exists())
 
     def test_admitting_or_releasing_a_program_that_does_not_exist_changes_nothing(self) -> None:
         self.cs.admit_publisher("program-zz", "ingest")

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Restart recovery of a started session (croccante#48-2). Unit tests with every dependency mocked.
+"""A restart leaves nothing behind (croccante#50-1). Unit tests with every dependency mocked.
 
-The control server is loaded as a fresh module for each "process": the durable record lives in a
-persistent directory that survives a restart, the runtime state directory does not. The filler
+Streams exist only as live condell orders: nothing is durable and nothing is re-adopted at start
+(the #48-2 session record and its re-adoption are removed). The control server is loaded as a fresh
+module for each "process". The Authorizer answers from the condell#1 PAT vectors, and the filler
 store, the as-aired capture, the destination supervisors and the secret provider are fakes. The
 single real collaborator in the disk test is DestinationRuntime, with only its process spawn stubbed,
 so the test sees exactly what the runtime writes.
@@ -25,14 +26,19 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import condell_wire as wire
 import destination_runtime
+from condell_fakes import CONTROLLER, OPERATOR, PUBLISHING_CONTROLLER, FakeAuthorizer, FakeClock
+from condell_wire import Order, Target
 from destination_runtime import DestinationRuntime
 from destination_store import DestinationError, parse_selection
 
 SERVER_PATH = Path(__file__).resolve().parents[1] / "control-server.py"
 REPOSITORY = Path(__file__).resolve().parents[1]
 PROGRAM = "program-restart"
+STREAM = "stream-restart"
 URL_A = "rtmp://ingest.example/live/fictional-key-a"
 URL_B = "rtmps://other.example:443/app/fictional-key-b"
 SELECTION = {
@@ -156,6 +162,15 @@ class FakeProcess:
         return self.returncode or 0
 
 
+def order(generation: int = 1, lease: int = 60) -> Order:
+    """A distribute order with two targets whose keys travel in the order (url + key)."""
+    return Order(stream_id=STREAM, role=wire.DISTRIBUTE, generation=generation, lease_seconds=lease,
+                 spec="distribute", outputs=(
+                     Target("sink-a", "rtmp://ingest.example/live", "fictional-key-a"),
+                     Target("sink-b", "rtmps://other.example:443/app", "fictional-key-b"),
+                 ))
+
+
 class RestartRecoveryTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -164,10 +179,13 @@ class RestartRecoveryTest(unittest.TestCase):
         self.fillers = self.root / "fillers"
         self.addCleanup(self.temporary.cleanup)
         self.process_spawns: list[FakeProcess] = []
-        self.real_supervisors = False
+        self.output = io.StringIO()
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(contextlib.redirect_stdout(self.output))
 
     def boot(self, run: str, *, prepared: tuple[str, ...] = ("v1",), provider: FakeProvider | None = None,
-             real_supervisors: bool = False, precreate: bool = True):
+             real_supervisors: bool = False, precreate: bool = False):
         """Load the control server as a new process. Only the persistent directory carries over."""
         global _loads
         _loads += 1
@@ -196,6 +214,7 @@ class RestartRecoveryTest(unittest.TestCase):
 
         module.REGISTRY._factory = factory
         module.DESTINATION_PROVIDER = provider or FakeProvider()
+        module.ENGINE._authorizer = FakeAuthorizer()
         if precreate:
             module.REGISTRY.create(PROGRAM)
         return module
@@ -203,245 +222,226 @@ class RestartRecoveryTest(unittest.TestCase):
     def start(self, module, key: str = "start-1", sequence: int = 1):
         return module.apply_command(module.REGISTRY.get(PROGRAM), "start", key, sequence, "v1", parse_selection(SELECTION))
 
-    @property
-    def record_path(self) -> Path:
-        return self.persistent / "programs" / PROGRAM / "session.json"
-
-    def session_record(self) -> dict[str, object]:
-        return json.loads((self.record_path).read_text(encoding="utf-8"))
-
     def every_file_text(self, *roots: Path) -> dict[Path, str]:
         return {
             path: path.read_text(encoding="utf-8", errors="ignore")
             for root in roots for path in root.rglob("*") if path.is_file()
         }
 
-    # -- #48-2 restart acceptance ------------------------------------------------------------
-
-    def test_started_program_with_a_filler_and_two_destinations_comes_back_started_after_restart(self) -> None:
-        before = self.boot("run-before")
-        status, payload = self.start(before)
-        self.assertEqual(status, 200, payload)
-        self.assertEqual(payload["requestedState"], "started")
-        session_id = payload["sessionId"]
-
-        after = self.boot("run-after")  # docker restart: fresh runtime state, same persistent volume
-        self.assertEqual(after.current_state(after.REGISTRY.get(PROGRAM))["requestedState"], "stopped")
-        after.readopt_session()
-
-        state = after.current_state(after.REGISTRY.get(PROGRAM))
-        self.assertEqual(state["requestedState"], "started")
-        self.assertEqual(state["actualState"], "started", state)
-        self.assertEqual(state["mode"], "waiting-for-publisher")
-        self.assertEqual(state["sessionId"], session_id)
-        self.assertEqual(state["filler"]["version"], "v1")
-        self.assertEqual(state["destinationConfiguration"]["count"], 2)
-        self.assertEqual([item["id"] for item in state["destinations"]], ["sink-a", "sink-b"])
-        self.assertEqual(after.REGISTRY.get(PROGRAM).destinations.activations, [["sink-a", "sink-b"]])
-        self.assertEqual(len(after.REGISTRY.get(PROGRAM).capture.starts), 1)
-
-    def test_restart_resolves_each_pinned_secret_version_again(self) -> None:
-        self.start(self.boot("run-before"))
-        provider = FakeProvider()
-        after = self.boot("run-after", provider=provider)
-        after.readopt_session()
-        self.assertEqual(provider.requests, [("secret-a", "version-a"), ("secret-b", "version-b")])
-
-    def test_no_resolved_url_is_written_to_disk_and_the_restart_still_relays_both_destinations(self) -> None:
-        before = self.boot("run-before", real_supervisors=True)
-        with patch.object(destination_runtime.subprocess, "Popen", self.fake_popen), \
-                patch.object(destination_runtime, "time", types.SimpleNamespace(sleep=lambda _s: None, monotonic=time.monotonic)):
-            self.assertEqual(self.start(before)[0], 200)
-            after = self.boot("run-after", real_supervisors=True)
-            after.readopt_session()
-            self.assertEqual(after.current_state(after.REGISTRY.get(PROGRAM))["actualState"], "started")
-
-        self.assertEqual([process.env["CROCCANTE_DESTINATION_URL"] for process in self.process_spawns], [URL_A, URL_B, URL_A, URL_B])
-        self.assertEqual([process.args[1:] for process in self.process_spawns], [[PROGRAM, "1"], [PROGRAM, "2"], [PROGRAM, "1"], [PROGRAM, "2"]])
-        volume = self.every_file_text(self.persistent)
-        runtime = self.every_file_text(self.root / "run-before", self.root / "run-after")
-        self.assertIn(self.record_path, volume)
-        self.assertTrue(volume and runtime, "the disk scan must cover files")
-        for text in [*volume.values(), *runtime.values()]:
-            for secret in (URL_A, URL_B, "fictional-key-a", "fictional-key-b"):
-                self.assertNotIn(secret, text)
-                self.assertEqual(list(self.persistent.rglob("dest-*.url")), [])
-        self.assertEqual(list((self.root / "run-after").rglob("dest-*.url")), [])
-
     def fake_popen(self, args, env=None, **_kwargs):
         process = FakeProcess(list(args), dict(env) if env is not None else None)
         self.process_spawns.append(process)
         return process
 
-    # -- re-adoption outcomes -----------------------------------------------------------------
+    # -- #50-1 restart acceptance ------------------------------------------------------------
 
-    def test_main_re_adopts_before_the_lifecycle_api_starts_serving(self) -> None:
-        self.start(self.boot("run-before"))
+    def test_after_a_restart_list_is_empty_and_resending_the_order_restarts_outputs(self) -> None:
+        before = self.boot("run-before")
+        status, created = before.ENGINE.apply(CONTROLLER, order())
+        self.assertTrue(created)
+        self.assertEqual(before.REGISTRY.get(STREAM).destinations.activations, [["sink-a", "sink-b"]])
+        self.assertEqual([item.id for item in status.outputs], ["sink-a", "sink-b"])
+
+        after = self.boot("run-after")  # docker restart: fresh runtime state, same persistent volume
+        after.clean_leftovers()
+        self.assertEqual(after.ENGINE.list(OPERATOR, True), [])
+        self.assertEqual(len(after.REGISTRY), 0)
+
+        status, created = after.ENGINE.apply(CONTROLLER, order())
+        self.assertTrue(created)
+        self.assertEqual(status.holder_principal_id, "principal-controller")
+        self.assertEqual(after.REGISTRY.get(STREAM).destinations.activations, [["sink-a", "sink-b"]])
+        self.assertEqual(
+            {item.id: item.state for item in after.ENGINE.get(CONTROLLER, STREAM).outputs},
+            {"sink-a": wire.WAITING_FOR_SIGNAL, "sink-b": wire.WAITING_FOR_SIGNAL},
+        )
+
+    def test_main_cleans_leftovers_before_serving_and_reads_nothing(self) -> None:
+        leftover = self.root / "run-after" / "programs" / "stale-stream"
+        leftover.mkdir(parents=True)
+        (leftover / "dest-1.state").write_text("live\n", encoding="utf-8")
+        old_record = self.persistent / "programs" / PROGRAM / "session.json"
+        old_record.parent.mkdir(parents=True)
+        old_record.write_text(json.dumps({"requestedState": "started"}), encoding="utf-8")
         after = self.boot("run-after")
         observed: dict[str, object] = {}
 
         class RecordingServer:
             def __init__(self, address, handler) -> None:
-                observed["bound"] = after.requested_state(after.REGISTRY.get(PROGRAM))
+                observed["bound"] = [name for name, _ in after.REGISTRY.items()]
 
             def serve_forever(self) -> None:
-                observed["serving"] = after.requested_state(after.REGISTRY.get(PROGRAM))
-                observed["active"] = after.REGISTRY.get(PROGRAM).destinations.active is not None
+                observed["leftover"] = leftover.exists()
+                observed["record"] = old_record.exists()
+                observed["condell"] = calls
 
+        calls: list[str] = []
         with patch.object(after, "ThreadingHTTPServer", RecordingServer), \
                 patch.object(after, "run_capture", lambda: None), \
+                patch.object(after, "serve_condell", lambda: calls.append("served")), \
                 patch.object(after.signal, "signal"):
             after.main()
-        self.assertEqual(observed, {"bound": "started", "serving": "started", "active": True})
+        self.assertEqual(observed, {"bound": [], "leftover": False, "record": False, "condell": ["served"]})
+        self.assertEqual(after.ENGINE.list(OPERATOR, True), [])
 
-    def test_failed_resolution_keeps_the_session_started_and_reports_it_failed(self) -> None:
-        self.start(self.boot("run-before"))
-        provider = FakeProvider(missing=frozenset({("secret-b", "version-b")}))
-        after = self.boot("run-after", provider=provider)
-        after.readopt_session()
-        state = after.current_state(after.REGISTRY.get(PROGRAM))
-        self.assertEqual(state["requestedState"], "started")
-        self.assertEqual((state["actualState"], state["mode"]), ("failed", "failed"))
-        self.assertIsNone(after.REGISTRY.get(PROGRAM).destinations.active)
-        self.assertEqual(after.REGISTRY.get(PROGRAM).capture.starts, [])
-        self.assertEqual(after.REGISTRY.get(PROGRAM).destinations.activations, [])
+    def test_clean_leftovers_keeps_the_streams_this_process_holds(self) -> None:
+        module = self.boot("run-only", precreate=True)
+        stale = module.REGISTRY.root / "stale-stream"
+        stale.mkdir(parents=True)
+        module.clean_leftovers()
+        self.assertTrue(module.REGISTRY.get(PROGRAM).directory.exists())
+        self.assertFalse(stale.exists())
+        # A runtime whose programs directory does not exist yet has nothing to clean.
+        fresh = self.boot("run-empty")
+        fresh.clean_leftovers()
+        self.assertFalse(fresh.REGISTRY.root.exists())
 
-    def test_missing_filler_keeps_the_session_started_and_resolves_nothing(self) -> None:
-        self.start(self.boot("run-before"))
-        provider = FakeProvider()
-        after = self.boot("run-after", prepared=(), provider=provider)
-        after.readopt_session()
-        state = after.current_state(after.REGISTRY.get(PROGRAM))
-        self.assertEqual((state["requestedState"], state["actualState"]), ("started", "failed"))
-        self.assertEqual(provider.requests, [])
+    def test_stopping_a_condell_stream_releases_its_slot_and_runtime_directory(self) -> None:
+        module = self.boot("run-only")
+        module.ENGINE.apply(CONTROLLER, order())
+        program = module.REGISTRY.get(STREAM)
+        status = module.ENGINE.stop(CONTROLLER, STREAM, 1)
+        self.assertEqual(status.stream_id, STREAM)
+        self.assertIsNone(module.REGISTRY.get(STREAM))
+        self.assertFalse(program.directory.exists())
+        self.assertEqual(module.ENGINE.list(OPERATOR, True), [])
 
-    def test_a_stopped_session_is_not_re_adopted(self) -> None:
-        before = self.boot("run-before")
-        self.start(before)
-        status, payload = before.apply_command(before.REGISTRY.get(PROGRAM), "stop", "stop-1", 2, None, None)
-        self.assertEqual((status, payload["commandResult"]["result"]), (200, "stopped"))
-        self.assertEqual(self.session_record()["requestedState"], "stopped")
+    def test_lease_expiry_stops_the_supervisors_and_releases_the_slot(self) -> None:
+        module = self.boot("run-only")
+        clock = FakeClock()
+        module.ENGINE._clock = clock
+        module.ENGINE.apply(CONTROLLER, order(lease=30))
+        clock.now += 31
+        module.ENGINE.sweep()
+        self.assertIsNone(module.REGISTRY.get(STREAM))
+        self.assertEqual([item.state for item in module.ENGINE.list(OPERATOR, True)], [wire.EXPIRED])
 
-        provider = FakeProvider()
-        after = self.boot("run-after", provider=provider)
-        after.readopt_session()
-        self.assertEqual(after.current_state(after.REGISTRY.get(PROGRAM))["requestedState"], "stopped")
-        self.assertEqual(provider.requests, [])
-        self.assertEqual(after.REGISTRY.get(PROGRAM).destinations.activations, [])
+    def test_a_legacy_start_writes_no_durable_record_and_no_url_reaches_disk(self) -> None:
+        before = self.boot("run-before", real_supervisors=True, precreate=True)
+        with patch.object(destination_runtime.subprocess, "Popen", self.fake_popen), \
+                patch.object(destination_runtime, "time", types.SimpleNamespace(sleep=lambda _s: None, monotonic=time.monotonic)):
+            self.assertEqual(self.start(before)[0], 200)
+            after = self.boot("run-after", real_supervisors=True)
+            after.clean_leftovers()
+            self.assertEqual(len(after.REGISTRY), 0)
 
-    def test_every_recorded_program_is_re_adopted_and_none_touches_another(self) -> None:
-        before = self.boot("run-before")
-        second = before.REGISTRY.create("program-two")
-        self.assertEqual(self.start(before)[0], 200)
-        status, _payload = before.apply_command(second, "start", "start-2", 1, "v1", parse_selection(SELECTION))
-        self.assertEqual(status, 200)
-        before.apply_command(before.REGISTRY.get(PROGRAM), "stop", "stop-1", 2, None, None)
+        self.assertEqual([process.env["CROCCANTE_DESTINATION_URL"] for process in self.process_spawns], [URL_A, URL_B])
+        self.assertEqual([process.args[1:] for process in self.process_spawns], [[PROGRAM, "1"], [PROGRAM, "2"]])
+        self.assertFalse((self.persistent / "programs").exists())
+        runtime = self.every_file_text(self.root / "run-before")
+        self.assertTrue(runtime, "the disk scan must cover files")
+        for text in runtime.values():
+            for secret in (URL_A, URL_B, "fictional-key-a", "fictional-key-b"):
+                self.assertNotIn(secret, text)
+        self.assertEqual(list(self.root.rglob("dest-*.url")), [])
+        self.assertEqual(list(self.root.rglob("session.json")), [])
 
-        after = self.boot("run-after", precreate=False)
-        after.readopt_session()
-        self.assertEqual([name for name, _ in after.REGISTRY.items()], [PROGRAM, "program-two"])
-        self.assertEqual(after.requested_state(after.REGISTRY.get(PROGRAM)), "stopped")
-        self.assertEqual(after.requested_state(after.REGISTRY.get("program-two")), "started")
-        self.assertEqual(after.REGISTRY.get(PROGRAM).destinations.activations, [])
-        self.assertEqual(len(after.REGISTRY.get("program-two").destinations.activations), 1)
+    # -- ProgramHost: the per-stream runtime behind the engine (croccante#50-1, #50-2, #50-5) --
 
-    def test_no_record_means_nothing_is_re_adopted(self) -> None:
-        after = self.boot("run-only")
-        after.readopt_session()
-        self.assertEqual(after.current_state(after.REGISTRY.get(PROGRAM))["requestedState"], "stopped")
-        self.assertFalse((self.record_path).exists())
+    def test_an_order_applied_while_a_publisher_is_connected_hands_its_application_to_the_outputs(self) -> None:
+        module = self.boot("run-only")
+        self.assertTrue(module.ENGINE.publish(STREAM, PUBLISHING_CONTROLLER, "ingest"))
+        _status, created = module.ENGINE.apply(CONTROLLER, order())
+        self.assertTrue(created)
+        program = module.REGISTRY.get(STREAM)
+        self.assertTrue(program.condell)
+        self.assertEqual(program.publisher_file.read_text(encoding="utf-8").strip(), "ingest")
+        self.assertEqual(program.destinations.activations, [["sink-a", "sink-b"]])
 
-    def test_a_record_whose_selection_hash_no_longer_matches_is_not_resolved(self) -> None:
-        self.start(self.boot("run-before"))
-        record = self.session_record()
-        record["destinationSelectionHash"] = "0" * 64
-        (self.record_path).write_text(json.dumps(record), encoding="utf-8")
-        provider = FakeProvider()
-        after = self.boot("run-after", provider=provider)
-        after.readopt_session()
-        self.assertEqual((after.current_state(after.REGISTRY.get(PROGRAM))["requestedState"], after.current_state(after.REGISTRY.get(PROGRAM))["actualState"]), ("started", "failed"))
-        self.assertEqual(provider.requests, [])
+    def test_admitting_a_publisher_to_a_condell_stream_marks_no_filler_gap(self) -> None:
+        module = self.boot("run-only")
+        module.ENGINE.apply(CONTROLLER, order())
+        program = module.REGISTRY.get(STREAM)
+        module.admit_publisher(STREAM, "ingest")
+        self.assertEqual(program.publisher_file.read_text(encoding="utf-8").strip(), "ingest")
+        self.assertFalse(program.publisher_seen_file.exists())
 
-    def test_a_record_without_identity_fields_is_re_adopted_as_failed_and_writes_no_identity(self) -> None:
-        self.start(self.boot("run-before"))
-        record = self.session_record()
-        for field in ("sessionId", "startedAt", "fillerVersion"):
-            record.pop(field)
-        (self.record_path).write_text(json.dumps(record), encoding="utf-8")
-        after = self.boot("run-after")
-        after.readopt_session()
-        self.assertEqual(after.current_state(after.REGISTRY.get(PROGRAM))["actualState"], "failed")
-        self.assertFalse((after.REGISTRY.get(PROGRAM).control_dir / "session.id").exists())
-        self.assertFalse((after.REGISTRY.get(PROGRAM).control_dir / "started.at").exists())
-        self.assertFalse((after.REGISTRY.get(PROGRAM).control_dir / "active-filler.version").exists())
+    def test_stopping_an_unknown_stream_or_a_legacy_program_keeps_the_legacy_runtime(self) -> None:
+        module = self.boot("run-only", precreate=True)
+        host = module.ProgramHost()
+        host.stop("never-created")
+        self.assertIsNone(module.REGISTRY.get("never-created"))
+        legacy = module.REGISTRY.get(PROGRAM)
+        host.stop(PROGRAM)
+        # A /v1/programs program is not a condell stream: its slot and directory stay for the adapter.
+        self.assertIs(module.REGISTRY.get(PROGRAM), legacy)
+        self.assertTrue(legacy.directory.exists())
+        self.assertEqual((legacy.control_dir / "requested.state").read_text(encoding="utf-8").strip(), "stopped")
 
-    def test_an_empty_record_is_ignored_like_a_missing_one(self) -> None:
-        self.start(self.boot("run-before"))
-        (self.record_path).write_text("", encoding="utf-8")
-        after = self.boot("run-after")
-        after.readopt_session()
-        self.assertEqual(after.current_state(after.REGISTRY.get(PROGRAM))["requestedState"], "stopped")
+    def test_dropping_a_publisher_asks_the_local_rtmp_control_without_a_key(self) -> None:
+        module = self.boot("run-only")
+        requested: list[tuple[str, float]] = []
 
-    def test_directories_that_are_not_programs_or_exceed_the_maximum_are_not_re_adopted(self) -> None:
-        (self.persistent / "programs" / "..not-a-program").mkdir(parents=True)
-        (self.persistent / "programs" / PROGRAM).mkdir()
-        (self.persistent / "programs" / "program-two").mkdir()
-        after = self.boot("run-after", precreate=False)
-        after.REGISTRY.maximum = 1
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            after.readopt_session()
-        self.assertEqual([name for name, _ in after.REGISTRY.items()], [PROGRAM])
-        self.assertIn("program limit reached", output.getvalue())
+        class Response:
+            def __enter__(self):
+                return self
 
-    def test_an_unreadable_record_is_reported_and_nothing_is_re_adopted(self) -> None:
-        self.start(self.boot("run-before"))
-        (self.record_path).write_text("{not json", encoding="utf-8")
-        provider = FakeProvider()
-        after = self.boot("run-after", provider=provider)
-        after.readopt_session()
-        self.assertEqual(after.current_state(after.REGISTRY.get(PROGRAM))["requestedState"], "stopped")
-        self.assertEqual(provider.requests, [])
+            def __exit__(self, *_exc) -> None:
+                return None
 
-    def test_a_start_whose_record_and_rollback_writes_both_fail_still_refuses_cleanly(self) -> None:
-        before = self.boot("run-before")
-        with patch.object(before, "persist_session", side_effect=OSError("disk full")):
-            status, payload = self.start(before)
-        self.assertEqual((status, payload["error"]), (503, "runtime_activation_failed"))
-        self.assertEqual(before.requested_state(before.REGISTRY.get(PROGRAM)), "stopped")
-        self.assertEqual(before.REGISTRY.get(PROGRAM).destinations.active, None)
+            def read(self) -> bytes:
+                requested.append(("read", 0))
+                return b""
 
-    # -- the durable record ---------------------------------------------------------------------
+        def fake_urlopen(url: str, timeout: float):
+            requested.append((url, timeout))
+            return Response()
 
-    def test_the_record_holds_references_and_never_a_url(self) -> None:
-        before = self.boot("run-before")
-        self.start(before)
-        record = self.session_record()
-        self.assertEqual(record["requestedState"], "started")
-        self.assertEqual(record["fillerVersion"], "v1")
-        self.assertEqual(record["destinationVersion"], "destinations-v1")
-        self.assertEqual(record["destinations"], SELECTION["destinations"])
-        self.assertEqual(oct((self.record_path).stat().st_mode & 0o777), "0o600")
-        text = (self.record_path).read_text(encoding="utf-8")
-        for secret in (URL_A, URL_B, "fictional-key-a", "fictional-key-b", "rtmp://", "rtmps://"):
-            self.assertNotIn(secret, text)
+        with patch.object(module, "urlopen", fake_urlopen):
+            module.ProgramHost().drop_publisher(STREAM, "ingest")
+        self.assertEqual(requested, [
+            (f"{module.RTMP_CONTROL_URL}?app=ingest&name={STREAM}", 2),
+            ("read", 0),
+        ])
 
-        status, _payload = before.apply_command(before.REGISTRY.get(PROGRAM), "stop", "stop-1", 2, None, None)
-        self.assertEqual(status, 200)
-        stopped = self.session_record()
-        self.assertEqual(stopped["requestedState"], "stopped")
-        self.assertIsNotNone(stopped["stoppedAt"])
-        self.assertEqual(stopped["destinations"], [])
+    def test_legacy_state_maps_the_session_mode_and_whether_it_is_started(self) -> None:
+        module = self.boot("run-only", precreate=True)
+        host = module.ProgramHost()
+        self.assertEqual(host.legacy_state("never-created"), (wire.ACCEPTED, False))
+        self.assertEqual(host.legacy_state(PROGRAM), (wire.ACCEPTED, False))
+        self.assertEqual(self.start(module)[0], 200)
+        self.assertEqual(host.legacy_state(PROGRAM), (wire.WAITING_FOR_SIGNAL, True))
 
-    def test_a_failed_record_write_refuses_to_stop_and_leaves_the_session_running(self) -> None:
-        before = self.boot("run-before")
-        self.start(before)
-        with patch.object(before, "persist_session", side_effect=OSError("disk full")):
-            status, payload = before.apply_command(before.REGISTRY.get(PROGRAM), "stop", "stop-1", 2, None, None)
-        self.assertEqual(status, 503)
-        self.assertEqual(payload["error"], "runtime_state_unwritable")
-        self.assertEqual(before.requested_state(before.REGISTRY.get(PROGRAM)), "started")
-        self.assertEqual(self.session_record()["requestedState"], "started")
+    def test_legacy_claim_refuses_a_stream_held_by_another_principal_and_a_full_runtime(self) -> None:
+        module = self.boot("run-only")
+        module.ENGINE.apply(CONTROLLER, order())
+        self.assertEqual(module.legacy_claim(STREAM), (409, {"error": "stream is held by another principal"}))
+        module.ENGINE.max_streams = 1
+        self.assertEqual(module.legacy_claim("program-other"), (409, {"error": "program limit reached"}))
+        module.ENGINE.max_streams = 2
+        self.assertIsNone(module.legacy_claim("program-other"))
+        self.assertEqual(
+            {item.stream_id: item.holder_principal_id for item in module.ENGINE.list(OPERATOR, True)},
+            {STREAM: "principal-controller", "program-other": "legacy-alana"},
+        )
+
+    def test_programs_routes_answer_409_for_a_stream_held_by_another_principal(self) -> None:
+        module = self.boot("run-only")
+        module.ENGINE.apply(CONTROLLER, order())
+        handler = module.Handler.__new__(module.Handler)
+        replies: list[tuple[int, dict]] = []
+        handler.send_json = lambda status, payload: replies.append((status, payload))
+        # GET/POST on an existing program, and the PUT that would create one, both refuse.
+        self.assertIsNone(handler.known_program(STREAM))
+        self.assertIsNone(handler.create_program(STREAM))
+        self.assertEqual(replies, [(409, {"error": "stream is held by another principal"})] * 2)
+        self.assertEqual(module.ENGINE.get(CONTROLLER, STREAM).holder_principal_id, "principal-controller")
+
+    def test_serve_condell_keeps_the_server_and_logs_where_it_listens(self) -> None:
+        module = self.boot("run-only")
+        served: list[tuple[object, str]] = []
+        server = object()
+
+        def fake_serve(service, bind):
+            served.append((service, bind))
+            return server
+
+        with patch.object(module.condell_runtime, "serve", fake_serve):
+            module.serve_condell()
+        self.assertIs(module.GRPC_SERVER, server)
+        self.assertEqual(served[0][1], module.CONDELL_GRPC_BIND)
+        self.assertIsInstance(served[0][0], module.condell_runtime.StreamControlService)
+        self.assertIn(f"condell StreamControl listening on {module.CONDELL_GRPC_BIND} max_streams=", self.output.getvalue())
 
     # -- the supervisor receives its URL from its environment -------------------------------
 

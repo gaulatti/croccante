@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
-"""Private, authenticated lifecycle API for every Croccante program in this runtime.
+"""Croccante's control surfaces: the condell v1 distribute role and the legacy lifecycle API.
 
-Each program has its own requested state, publisher marker, destination
-supervisors, filler pointer, as-aired capture and command journal, under
-``$STATE_DIR/programs/<programId>/``. One program's Start, Stop, filler switch,
-publisher or failure never touches another program's state.
+``condell.v1.StreamControl`` (gRPC, condell_runtime) is the API: a stream exists
+only while its order's lease is live, and nothing about it is durable. After a
+restart the runtime holds no stream and the clients re-apply (croccante#50-1).
+
+``/v1/programs`` is kept for one release as an adapter (croccante#50-5): every
+call binds the program to principal ``legacy-alana`` through the same claim
+table, so the adapter and the condell API are mutually exclusive per stream.
+
+Each stream has its own publisher marker, destination supervisors and runtime
+files under ``$STATE_DIR/programs/<streamId>/``. One stream's Start, Stop,
+publisher or failure never touches another stream's state.
 """
 
 from __future__ import annotations
@@ -13,6 +20,7 @@ import hashlib
 import hmac
 import json
 import os
+import shutil
 import signal
 import time
 import threading
@@ -20,8 +28,11 @@ import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
+from urllib.request import urlopen
 
+import condell_runtime
+import destination_store
 from capture_runtime import CaptureRuntime
 from destination_runtime import DestinationRuntime
 from destination_store import (
@@ -43,9 +54,7 @@ from mcp_tools import Readers
 from programs import (
     ProgramError,
     ProgramRegistry,
-    PublishAuthorizer,
     maximum_from_environment,
-    publish_token_secret_id,
     valid_program_id,
 )
 
@@ -76,12 +85,14 @@ PUBLISH_METRICS = {"accepted": 0, "refused": 0, "ended": 0}
 # refused (gaulatti/ariston#217), by bounded level.
 DESTINATION_UNKNOWN_KEYS = {"request": 0, "selection": 0, "destination": 0}
 DESTINATION_REQUEST_KEYS = frozenset({"commandId", "version", "destinations"})
-# Durable lifecycle record for restart recovery (croccante#48-2). It lives on a volume, so it outlives
-# the container. One record per program, under programs/<programId>/session.json. It holds the requested
-# state, identities, the filler version and the destination references (id, secret, pinned version).
-# It never holds a resolved URL.
+# No stream state is durable (croccante#50-1). Session records an older image left on this volume
+# (programs/<id>/session.json) are removed at start and never read.
 PERSISTENT_STATE_DIR = Path(os.environ.get("CROCCANTE_STATE_DIR", "/var/lib/croccante/state"))
-SESSION_RECORD_SCHEMA = 1
+# condell.v1.StreamControl. Loopback by default; the Dockerfile does not publish it.
+CONDELL_GRPC_BIND = os.environ.get("CONDELL_GRPC_BIND", condell_runtime.DEFAULT_GRPC_BIND).strip()
+# nginx-rtmp's control module (nginx.conf), used to displace a publisher on a takeover.
+RTMP_CONTROL_URL = "http://127.0.0.1:8080/control/drop/publisher"
+GRPC_SERVER = None
 DESTINATION_PROVIDER = None
 # MCP endpoint and OAuth sign-in proxy. Cognito is optional: without it, /oauth/authorize answers 503.
 MCP_PATH = "/mcp"
@@ -158,6 +169,8 @@ class Program:
         # Each program records under its own directory. The storage and retention
         # bounds are shared across every program's directory under CAPTURE_ROOT.
         self.capture = CaptureRuntime(CAPTURE_ROOT / program_id, shared_root=CAPTURE_ROOT)
+        # True once a condell order drives this stream: no filler, no command journal.
+        self.condell = False
         self.lock = threading.RLock()
         self.preparation_lock = threading.Lock()
 
@@ -170,13 +183,6 @@ def destination_provider():
     if DESTINATION_PROVIDER is None:
         DESTINATION_PROVIDER = provider_from_environment()
     return DESTINATION_PROVIDER
-
-
-def publish_token(program_id: str) -> str:
-    return str(destination_provider().current(publish_token_secret_id(program_id))["token"])
-
-
-PUBLISHER = PublishAuthorizer(is_known=lambda name: REGISTRY.get(name) is not None, lookup_token=publish_token)
 
 
 def count_unknown_destination_key(level: str) -> None:
@@ -315,123 +321,6 @@ def record_command(program: Program, key: str, record: dict[str, object]) -> Non
     atomic_write(program.control_dir / "last.sequence", str(record["sequence"]))
 
 
-def session_record_path(program_id: str) -> Path:
-    return PERSISTENT_STATE_DIR / "programs" / program_id / "session.json"
-
-
-def persist_session(
-    program: Program,
-    requested: str,
-    *,
-    session_id: str | None = None,
-    started_at: str | None = None,
-    stopped_at: str | None = None,
-    filler_version: str | None = None,
-    selection: DestinationSelection | None = None,
-) -> None:
-    """Write the program's durable lifecycle record. It holds references only, never a resolved URL (croccante#48-2)."""
-    record = {
-        "schema": SESSION_RECORD_SCHEMA,
-        "programId": program.program_id,
-        "requestedState": requested,
-        "sessionId": session_id,
-        "startedAt": started_at,
-        "stoppedAt": stopped_at,
-        "fillerVersion": filler_version,
-        "destinationVersion": selection.version if selection else None,
-        "destinationSelectionHash": selection.selection_hash if selection else None,
-        "destinations": [
-            {"id": item.destination_id, "secretId": item.secret_id, "versionId": item.version_id}
-            for item in selection.references
-        ] if selection else [],
-    }
-    target = session_record_path(program.program_id)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.write(canonical_json(record) + "\n")
-    os.replace(temporary, target)
-
-
-def load_session_record(program_id: str) -> dict[str, object] | None:
-    raw = read_text(session_record_path(program_id))
-    if not raw:
-        return None
-    try:
-        value = json.loads(raw)
-    except json.JSONDecodeError:
-        print(f"[control] session record for program={program_id} is unreadable; nothing is re-adopted", flush=True)
-        return None
-    return value if isinstance(value, dict) else None
-
-
-def readopt_program(program: Program) -> None:
-    """Re-adopt one program's session that was started before this process ran (croccante#48-2).
-
-    The filler and the pinned destination references come from the durable record. Each destination URL
-    is resolved again from its pinned secret version and reaches only a supervisor's process environment.
-    If that cannot be done, the requested state stays started and the session reports failed, so health
-    shows it instead of a silent stop.
-    """
-    record = load_session_record(program.program_id)
-    if record is None or record.get("requestedState") != "started":
-        return
-    filler_version = record.get("fillerVersion")
-    reason: str | None = None
-    try:
-        if not isinstance(filler_version, str) or not program.filler.ready_for_start(filler_version):
-            raise DestinationError("filler_not_prepared")
-        references = record.get("destinations")
-        selection = parse_selection({
-            "version": record.get("destinationVersion"),
-            "destinations": [
-                {"id": item.get("id"), "secretId": item.get("secretId"), "versionId": item.get("versionId")}
-                for item in references
-            ] if isinstance(references, list) else None,
-        })
-        if selection.selection_hash != record.get("destinationSelectionHash"):
-            raise DestinationError("selection_hash_mismatch")
-        program.destinations.activate(resolve_destinations(selection))
-    except (DestinationError, PreparationError, OSError, AttributeError, KeyError, TypeError, ValueError) as exc:
-        reason = getattr(exc, "reason", type(exc).__name__)
-    if isinstance(record.get("sessionId"), str):
-        atomic_write(program.control_dir / "session.id", record["sessionId"])
-    if isinstance(record.get("startedAt"), str):
-        atomic_write(program.control_dir / "started.at", record["startedAt"])
-    if isinstance(filler_version, str):
-        atomic_write(program.control_dir / "active-filler.version", filler_version)
-    atomic_write(program.control_dir / "requested.state", "started")
-    if reason is None:
-        capture_started(program, str(filler_version))
-        print(f"[control] re-adopted the started session for program={program.program_id}", flush=True)
-    else:
-        print(
-            f"[control] session re-adoption failed for program={program.program_id} ({reason}); "
-            "requested state stays started",
-            flush=True,
-        )
-
-
-def readopt_session() -> None:
-    """Re-adopt every program that has a durable record, up to the program maximum."""
-    root = PERSISTENT_STATE_DIR / "programs"
-    try:
-        names = sorted(entry.name for entry in root.iterdir() if entry.is_dir())
-    except OSError:
-        return
-    for name in names:
-        if not valid_program_id(name):
-            continue
-        try:
-            program = REGISTRY.create(name)
-        except ProgramError:
-            print("[control] program limit reached; a recorded program is not re-adopted", flush=True)
-            continue
-        with program.lock:
-            readopt_program(program)
-
-
 def resolve_destinations(selection: DestinationSelection):
     try:
         resolved = resolve_selection(selection, destination_provider())
@@ -481,6 +370,8 @@ def capture_tick(program: Program) -> None:
 def run_capture() -> None:
     while True:
         time.sleep(CAPTURE_INTERVAL_SECONDS)
+        # Lapsed condell leases expire on the same once-a-second tick (croccante#50-1).
+        ENGINE.sweep()
         for _program_id, program in REGISTRY.items():
             capture_tick(program)
 
@@ -559,21 +450,11 @@ def apply_command(
                 if program.publisher_file.exists():
                     atomic_write(program.publisher_seen_file, now())
                 atomic_write(program.control_dir / "active-filler.version", filler_version)
-                # The durable record is written before the public transition, so a committed start is
-                # re-adopted after a restart and a failed write leaves nothing to re-adopt.
-                persist_session(
-                    program, "started", session_id=session_id, started_at=started_at,
-                    filler_version=filler_version, selection=destination_selection,
-                )
                 # Commit the public lifecycle transition last. Supervisors
                 # cannot open destinations while this remains stopped.
                 atomic_write(program.control_dir / "requested.state", "started")
             except OSError:
                 program.destinations.deactivate()
-                try:
-                    persist_session(program, "stopped", stopped_at=now())
-                except OSError:
-                    pass
                 state = current_state(program)
                 state["error"] = "runtime_activation_failed"
                 return 503, state
@@ -585,13 +466,6 @@ def apply_command(
             program.destinations.deactivate()
         else:
             stopped_at = now()
-            # Persist the stop first: a restart must never re-adopt a session the operator stopped.
-            try:
-                persist_session(program, "stopped", stopped_at=stopped_at)
-            except OSError:
-                state = current_state(program)
-                state["error"] = "runtime_state_unwritable"
-                return 503, state
             atomic_write(program.control_dir / "requested.state", "stopped")
             program.publisher_seen_file.unlink(missing_ok=True)
             (program.control_dir / "active-filler.version").unlink(missing_ok=True)
@@ -690,7 +564,9 @@ def admit_publisher(name: str, application: str) -> None:
         return
     with program.lock:
         atomic_write(program.publisher_file, application)
-        atomic_write(program.publisher_seen_file, now())
+        # A condell stream has no filler, so its supervisors wait instead of filling after the publisher leaves.
+        if not program.condell:
+            atomic_write(program.publisher_seen_file, now())
         increment_counter(program.metrics_dir / "hooks" / "publisher-connect.total")
 
 
@@ -704,6 +580,105 @@ def release_publisher(name: str, application: str) -> None:
             return
         program.publisher_file.unlink(missing_ok=True)
         increment_counter(program.metrics_dir / "hooks" / "publisher-disconnect.total")
+
+
+# Legacy session mode (current_state) to the condell stream State reported in List.
+LEGACY_MODE_STATES = {
+    "idle": condell_runtime.wire.ACCEPTED,
+    "waiting-for-publisher": condell_runtime.wire.WAITING_FOR_SIGNAL,
+    "live": condell_runtime.wire.LIVE,
+    "filler": condell_runtime.wire.STANDBY,
+    "stopping": condell_runtime.wire.STANDBY,
+    "failed": condell_runtime.wire.FAILED,
+}
+
+
+class ProgramHost:
+    """Runs condell streams on the per-stream runtime: its directory and one supervisor per target."""
+
+    def start(self, stream_id: str, outputs, publisher_application: str | None) -> None:
+        program = REGISTRY.create(stream_id)
+        with program.lock:
+            program.condell = True
+            program.capture.stop()
+            atomic_write(program.control_dir / "requested.state", "stopped")
+            program.publisher_seen_file.unlink(missing_ok=True)
+            (program.control_dir / "active-filler.version").unlink(missing_ok=True)
+            atomic_write(program.control_dir / "condell", "1")
+            digest = hashlib.sha256(canonical_json([item.id for item in outputs]).encode("utf-8")).hexdigest()
+            # Supervisors are keyed (streamId, targetId): dest-<n>.id holds the target id. The URL, which may
+            # carry a key, reaches only the supervisor's process environment.
+            program.destinations.activate(destination_store.ResolvedSelection(
+                DestinationSelection("condell", (), digest),
+                tuple(destination_store.ResolvedDestination(item.id, item.url) for item in outputs),
+            ))
+            atomic_write(program.control_dir / "session.id", str(uuid.uuid4()))
+            atomic_write(program.control_dir / "started.at", now())
+            (program.control_dir / "stopped.at").unlink(missing_ok=True)
+            if publisher_application:
+                atomic_write(program.publisher_file, publisher_application)
+            atomic_write(program.control_dir / "requested.state", "started")
+
+    def stop(self, stream_id: str) -> None:
+        program = REGISTRY.get(stream_id)
+        if program is None:
+            return
+        with program.lock:
+            atomic_write(program.control_dir / "requested.state", "stopped")
+            atomic_write(program.control_dir / "stopped.at", now())
+            program.publisher_seen_file.unlink(missing_ok=True)
+            (program.control_dir / "active-filler.version").unlink(missing_ok=True)
+            program.destinations.deactivate()
+            program.capture.stop()
+        if program.condell:
+            # A condell stream leaves nothing behind: its slot and runtime directory are released.
+            REGISTRY.remove(stream_id)
+            shutil.rmtree(program.directory, ignore_errors=True)
+
+    def output_states(self, stream_id: str) -> dict[str, tuple[int, str]]:
+        program = REGISTRY.get(stream_id)
+        if program is None:
+            return {}
+        return {
+            str(row["id"]): (
+                condell_runtime.output_state(str(row["mode"])),
+                read_text(program.directory / f"dest-{row['index']}.error"),
+            )
+            for row in destination_state(program)
+            if row["id"]
+        }
+
+    def drop_publisher(self, stream_id: str, application: str) -> None:
+        query = urlencode({"app": application, "name": stream_id})
+        with urlopen(f"{RTMP_CONTROL_URL}?{query}", timeout=2) as response:
+            response.read()
+
+    def legacy_state(self, stream_id: str) -> tuple[int, bool]:
+        program = REGISTRY.get(stream_id)
+        if program is None:
+            return condell_runtime.wire.ACCEPTED, False
+        state = current_state(program)
+        return LEGACY_MODE_STATES.get(str(state["mode"]), condell_runtime.wire.FAILED), state["requestedState"] == "started"
+
+
+ENGINE = condell_runtime.StreamEngine(
+    authorizer=condell_runtime.CachedAuthorizer(condell_runtime.authorizer_from_environment()),
+    host=ProgramHost(),
+    resolve_key=condell_runtime.key_ref_resolver(lambda: destination_provider()),
+    max_streams=REGISTRY.maximum,
+    service_version=os.environ.get("CROCCANTE_BUILD_VERSION", "development"),
+)
+
+
+def legacy_claim(program_id: str) -> tuple[int, dict[str, object]] | None:
+    """Bind a /v1/programs call to principal legacy-alana (croccante#50-5). An HTTP refusal, or None."""
+    try:
+        ENGINE.legacy_claim(program_id)
+    except condell_runtime.ControlError as exc:
+        if exc.reason == condell_runtime.CAPACITY:
+            return 409, {"error": "program limit reached"}
+        return 409, {"error": "stream is held by another principal"}
+    return None
 
 
 def mcp_endpoint():
@@ -952,10 +927,15 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def known_program(self, program_id: str) -> Program | None:
-        """The program for a GET or POST. An unknown program is never created by those methods."""
+        """The program for a GET or POST, with its legacy-alana lease renewed. Never created by those methods."""
         program = REGISTRY.get(program_id)
         if program is None:
             self.send_json(404, {"error": "program not found"})
+            return None
+        refusal = legacy_claim(program_id)
+        if refusal is not None:
+            self.send_json(*refusal)
+            return None
         return program
 
     def read_body(self, limit: int) -> bytes | None:
@@ -1092,6 +1072,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def create_program(self, program_id: str) -> Program | None:
         """The program for an authenticated PUT, created on first use. None when the runtime is full."""
+        refusal = legacy_claim(program_id)
+        if refusal is not None:
+            self.send_json(*refusal)
+            return None
         try:
             return REGISTRY.create(program_id)
         except ProgramError:
@@ -1242,9 +1226,10 @@ class Handler(BaseHTTPRequestHandler):
     def handle_publish_callback(self, path: str) -> None:
         """nginx-rtmp's on_publish (publish-auth) and on_publish_done callbacks, loopback only.
 
-        A publisher is admitted with 200 only for a known program, an allowed
-        application, and that program's token. Every other answer is 403 and
-        nginx drops the publisher.
+        The publisher's ``key`` (the ``?key=<PAT>`` of its URL) is a personal access token. It is admitted
+        with 200 only when the Authorizer allows it ``condell:stream:publish`` and the stream's holder,
+        one-publisher and takeover rules allow it (croccante#50-2). Every other answer is 403 and nginx
+        drops the publisher. The key is never logged.
         """
         self.begin_metric("publish-auth" if path == PUBLISH_AUTH_PATH else "publish-done")
         if self.client_address[0] not in LOOPBACK_CLIENTS:
@@ -1267,12 +1252,16 @@ class Handler(BaseHTTPRequestHandler):
             fields = {}
         name = fields.get("name", "")
         application = fields.get("app", "")
+        client_id = fields.get("clientid", "")
         if path == PUBLISH_DONE_PATH:
-            release_publisher(name, application)
+            # A publisher displaced by a takeover reports its end after its successor is admitted.
+            if ENGINE.publish_done(name, application, client_id):
+                release_publisher(name, application)
             PUBLISH_METRICS["ended"] += 1
             self.send_empty(200)
             return
-        if PUBLISHER.authorize(name, application, fields.get("token", "")):
+        key = fields.get("key") or fields.get("token", "")
+        if ENGINE.publish(name, key, application, client_id):
             admit_publisher(name, application)
             PUBLISH_METRICS["accepted"] += 1
             self.send_empty(200)
@@ -1281,8 +1270,33 @@ class Handler(BaseHTTPRequestHandler):
         self.send_empty(403)
 
 
+def clean_leftovers() -> None:
+    """Nothing survives a restart (croccante#50-1): leftover runtime directories and old session records go.
+
+    A directory is a leftover when this process holds no stream for it; nothing in it is read.
+    """
+    known = {name for name, _program in REGISTRY.items()}
+    if REGISTRY.root.is_dir():
+        for entry in REGISTRY.root.iterdir():
+            if entry.name not in known:
+                shutil.rmtree(entry, ignore_errors=True)
+    shutil.rmtree(PERSISTENT_STATE_DIR / "programs", ignore_errors=True)
+
+
+def serve_condell() -> None:
+    """Serve condell.v1.StreamControl. A failure is logged; the legacy API keeps serving."""
+    global GRPC_SERVER
+    try:
+        GRPC_SERVER = condell_runtime.serve(condell_runtime.StreamControlService(ENGINE), CONDELL_GRPC_BIND)
+    except Exception as exc:  # noqa: BLE001 - grpc missing or the bind refused
+        print(f"[control] condell StreamControl is not served: {type(exc).__name__}", flush=True)
+        return
+    print(f"[control] condell StreamControl listening on {CONDELL_GRPC_BIND} max_streams={ENGINE.max_streams}", flush=True)
+
+
 def main() -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
+    clean_leftovers()
     REGISTRY.root.mkdir(parents=True, exist_ok=True)
     threading.Thread(target=run_capture, name="as-aired-capture", daemon=True).start()
 
@@ -1294,8 +1308,7 @@ def main() -> None:
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, stop_runtime)
     signal.signal(signal.SIGINT, stop_runtime)
-    # Re-adopt before the lifecycle API accepts a request, so no command races the restart (croccante#48-2).
-    readopt_session()
+    serve_condell()
     server = ThreadingHTTPServer((CONTROL_BIND, CONTROL_PORT), Handler)
     print(f"[control] listening on {CONTROL_BIND}:{CONTROL_PORT} maximum_programs={REGISTRY.maximum}", flush=True)
     server.serve_forever()

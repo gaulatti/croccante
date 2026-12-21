@@ -537,7 +537,10 @@ class DeployWorkflowContractTests(unittest.TestCase):
         self.assertIn("github.event.inputs.target != 'kubernetes'", self.ssh.split("    runs-on:", 1)[0])
         self.assertIn("    runs-on: ubuntu-latest\n", self.ssh)
         self.assertIn("    needs: build\n", self.ssh)
-        self.assertIn("PROGRAM_ID", self.ssh)
+        # croccante#50-4: the SSH deploy no longer needs a program id; the
+        # on-air gate lists every stream through condell instead.
+        self.assertNotIn("PROGRAM_ID", self.ssh)
+        self.assertIn("condell", self.ssh)
 
     def test_kubernetes_job_runs_on_helix_pool_with_production_kubeconfig(self):
         self.assertIn("    runs-on: helix-deploy\n", self.kubernetes)

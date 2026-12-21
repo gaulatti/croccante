@@ -155,7 +155,7 @@ class BlueGreenTest(unittest.TestCase):
             "BG_ROOT": str(self.root),
             "BG_CONTROL_CALL": str(CONTROL_CALL),
             "BG_FRONT_IMAGE": "croccante-front:test",
-            "PROGRAM_ID": "program-under-test",
+            "BG_STREAM_ID": "program-under-test",
             "AWS_REGION": "eu-west-1",
             "BG_IMAGE": "ghcr.io/example/croccante:new",
             "BG_FILLER_VERSION": "dest-1",
@@ -315,10 +315,24 @@ class BlueGreenTest(unittest.TestCase):
 
     def test_missing_inputs_stop_before_any_docker_call(self) -> None:
         self.set_state({}, active=None)
-        result = self.run_script("deploy", env_drop=("PROGRAM_ID",))
+        result = self.run_script("deploy", env_drop=("BG_STREAM_ID",))
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("PROGRAM_ID is not set", result.stderr)
+        self.assertIn("BG_STREAM_ID is not set", result.stderr)
         self.assertEqual(self.calls(), [])
+
+    def test_preflight_names_every_missing_input_and_file(self) -> None:
+        self.set_state({}, active=None)
+        (self.root / "control-token").unlink(missing_ok=True)
+        (self.root / "aws-credentials").unlink(missing_ok=True)
+        result = self.run_script("deploy", env_drop=("BG_STREAM_ID", "AWS_REGION"))
+        self.assertNotEqual(result.returncode, 0)
+        for name in ("BG_STREAM_ID is not set", "AWS_REGION is not set",
+                     f"missing or empty {self.root}/control-token", f"missing or empty {self.root}/aws-credentials"):
+            self.assertIn(name, result.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_colour_no_longer_receives_a_program_variable(self) -> None:
+        self.assertNotIn("PROGRAM_ID", SCRIPT.read_text(encoding="utf-8"))
 
     def test_unknown_colour_and_usage_are_rejected(self) -> None:
         self.set_state({}, active=None)

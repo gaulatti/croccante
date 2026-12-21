@@ -26,7 +26,8 @@
 # them. Two colours never hold the same destination key at once.
 #
 # Environment:
-#   PROGRAM_ID, AWS_REGION        required for every action that touches a colour
+#   BG_STREAM_ID, AWS_REGION      required for every action that touches a colour; BG_STREAM_ID
+#                                 names the stream the colours carry through the /v1/programs adapter
 #   BG_IMAGE                      image reference to deploy (deploy only)
 #   BG_FILLER_VERSION             the prepared filler version a session starts with
 #   BG_SELECTION_FILE             JSON {"version", "destinations"} for the selection
@@ -95,7 +96,6 @@ run_colour() {
     _c="$1"; _image="$2"; _name=$(colour_container "$_c")
     mkdir -p "$STATE/$_c/as-aired"
     "$DOCKER" run -d --name "$_name" --restart unless-stopped --network "$NETWORK" \
-        -e PROGRAM_ID="$PROGRAM_ID" \
         -e AWS_REGION="$AWS_REGION" \
         -e CROCCANTE_ENVIRONMENT=production \
         -e DESTINATION_SECRET_PROVIDER="${BG_SECRET_PROVIDER:-aws}" \
@@ -116,7 +116,7 @@ api() {
     _key="bg-$_action-$_c-$(date +%s)-$$"
     _sequence=$(date +%s)
     "$DOCKER" exec -i "$_name" python3 -c "$CONTROL_CODE" \
-        "$_action" "$BG_FILLER_VERSION" "$_key" "$_sequence" "$PROGRAM_ID" < "$BG_SELECTION_FILE"
+        "$_action" "$BG_FILLER_VERSION" "$_key" "$_sequence" "$BG_STREAM_ID" < "$BG_SELECTION_FILE"
 }
 
 # Points the front at colour $1. The candidate is validated before any reload;
@@ -214,14 +214,17 @@ cutover() {
     log "cutover complete: relay is on $_to"
 }
 
+# Preflight: every missing input and host file is named before any container is touched.
 require_inputs() {
-    [ -n "${PROGRAM_ID:-}" ] || fail "PROGRAM_ID is not set"
-    [ -n "${AWS_REGION:-}" ] || fail "AWS_REGION is not set"
-    [ -n "${BG_FILLER_VERSION:-}" ] || fail "BG_FILLER_VERSION is not set"
-    [ -s "${BG_SELECTION_FILE:-/nonexistent}" ] || fail "BG_SELECTION_FILE is missing or empty"
-    [ -s "$ROOT/control-token" ] || fail "missing or empty $ROOT/control-token"
-    [ -s "$ROOT/aws-credentials" ] || fail "missing or empty $ROOT/aws-credentials"
-    [ -s "$CONTROL_CALL" ] || fail "control helper $CONTROL_CALL is missing"
+    _missing=""
+    for _name in BG_STREAM_ID AWS_REGION BG_FILLER_VERSION; do
+        eval "_value=\${$_name:-}"
+        [ -n "$_value" ] || { printf '::error::bluegreen: %s is not set\n' "$_name" >&2; _missing="$_missing $_name"; }
+    done
+    for _file in "${BG_SELECTION_FILE:-BG_SELECTION_FILE}" "$ROOT/control-token" "$ROOT/aws-credentials" "$CONTROL_CALL"; do
+        [ -s "$_file" ] || { printf '::error::bluegreen: missing or empty %s\n' "$_file" >&2; _missing="$_missing $_file"; }
+    done
+    [ -z "$_missing" ] || fail "preflight: missing$_missing"
 }
 
 deploy() {

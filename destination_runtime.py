@@ -32,7 +32,7 @@ class DestinationRuntime:
         os.replace(temporary, path)
 
     def _remove_runtime_files(self) -> None:
-        for pattern in ("dest-*.url", "dest-*.id", "dest-*.pid", "dest-*.wrapper.pid", "dest-*.ffmpeg.pid", "dest-*.state"):
+        for pattern in ("dest-*.url", "dest-*.id", "dest-*.pid", "dest-*.wrapper.pid", "dest-*.ffmpeg.pid", "dest-*.state", "dest-*.error"):
             for path in self.state_dir.glob(pattern):
                 path.unlink(missing_ok=True)
         self._write_private(self.state_dir / "dest.count", "0")

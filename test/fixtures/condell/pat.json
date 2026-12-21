@@ -1,0 +1,28 @@
+{
+  "version": "condell-pat-vectors/1",
+  "note": "Opaque PAT semantics from spec/condell-v1.md. Tokens are fixed test fixtures, not secrets. No issuer, audience, subject, key ID or expiry claim is defined by the contract, so none is tested here.",
+  "fixtures": [
+    {"id": "obs-publisher", "token": "fixture-pat-publish", "principal_id": "principal-obs", "roles": ["publisher"], "permissions": ["condell:stream:publish"]},
+    {"id": "controller", "token": "fixture-pat-controller", "principal_id": "principal-controller", "roles": ["controller"], "permissions": ["condell:stream:apply", "condell:stream:stop", "condell:stream:read"]},
+    {"id": "other-controller", "token": "fixture-pat-other", "principal_id": "principal-other", "roles": ["controller"], "permissions": ["condell:stream:apply", "condell:stream:stop", "condell:stream:read"]},
+    {"id": "operator", "token": "fixture-pat-operator", "principal_id": "principal-operator", "roles": ["operator"], "permissions": ["condell:stream:apply", "condell:stream:stop", "condell:stream:read", "condell:stream:admin", "condell:stream:publish", "condell:stream:takeover"]}
+  ],
+  "cases": [
+    {"case": "valid token, exact permission", "token": "fixture-pat-publish", "permission": "condell:stream:publish",
+     "expect": {"authenticated": true, "allowed": true, "reason": "allowed", "principal_id": "principal-obs"}},
+    {"case": "valid token, narrowed without the requested permission", "token": "fixture-pat-publish", "permission": "condell:stream:apply",
+     "expect": {"authenticated": true, "allowed": false, "reason": "permission-denied", "principal_id": "principal-obs"}},
+    {"case": "stream-key PAT cannot send orders", "token": "fixture-pat-publish", "permission": "condell:stream:stop",
+     "expect": {"authenticated": true, "allowed": false, "reason": "permission-denied", "principal_id": "principal-obs"}},
+    {"case": "controller token has apply but not takeover", "token": "fixture-pat-controller", "permission": "condell:stream:takeover",
+     "expect": {"authenticated": true, "allowed": false, "reason": "permission-denied", "principal_id": "principal-controller"}},
+    {"case": "operator token holds takeover", "token": "fixture-pat-operator", "permission": "condell:stream:takeover",
+     "expect": {"authenticated": true, "allowed": true, "reason": "allowed", "principal_id": "principal-operator"}},
+    {"case": "unknown opaque token", "token": "fixture-unknown", "permission": "condell:stream:read",
+     "expect": {"authenticated": false, "allowed": false, "reason": "invalid-token"}},
+    {"case": "empty token is unauthenticated", "token": "", "permission": "condell:stream:read",
+     "expect": {"authenticated": false, "allowed": false, "reason": "invalid-token"}},
+    {"case": "authorizer unavailable fails closed", "token": "fixture-pat-publish", "permission": "condell:stream:publish", "source_fails": true,
+     "expect": {"authenticated": false, "allowed": false, "reason": "", "error": "authorizer-unavailable"}}
+  ]
+}

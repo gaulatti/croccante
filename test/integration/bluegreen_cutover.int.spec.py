@@ -138,7 +138,7 @@ class BlueGreenCutoverTest(unittest.TestCase):
                 "-e DESTINATION_FAKE_SECRETS_FILE=/run/secrets/destination-fixtures "
                 f"--mount type=bind,src={self.secrets},dst=/run/secrets/destination-fixtures,readonly"
             ),
-            "PROGRAM_ID": "e2e-program",
+            "BG_STREAM_ID": "e2e-program",
             "AWS_REGION": "eu-west-1",
         }
 

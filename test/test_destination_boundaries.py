@@ -223,6 +223,14 @@ class FileProviderTest(unittest.TestCase):
                 with self.subTest(secret=secret_id, version=version):
                     self.assertEqual(reason_of(provider.get, secret_id, version), "secret_unavailable")
 
+    def test_current_reads_the_awscurrent_version(self) -> None:
+        # keyRef targets resolve through current(); the per-program publish token that
+        # used to reach it is gone, so it is checked directly. The file is a mock.
+        path = types.SimpleNamespace(read_text=lambda encoding: json.dumps({"known": {"AWSCURRENT": SECRET, "v1": {}}}))
+        provider = FileSecretProvider(path)  # type: ignore[arg-type]
+        self.assertEqual(provider.current("known"), SECRET)
+        self.assertEqual(reason_of(provider.current, "unknown"), "secret_unavailable")
+
 
 class ProviderSelectionTest(unittest.TestCase):
     def environment(self, **values: str):

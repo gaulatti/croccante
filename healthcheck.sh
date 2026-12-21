@@ -13,32 +13,33 @@ set -u
 
 # Checks the program selected by use_program. Prints the first failure and returns 1.
 check_program() {
-    COUNT=$(cat "$PROGRAM_DIR/dest.count" 2>/dev/null) || { echo "$PROGRAM_ID: no destination count"; return 1; }
-    case "$COUNT" in ''|*[!0-9]*) echo "$PROGRAM_ID: invalid destination count"; return 1 ;; esac
+    COUNT=$(cat "$PROGRAM_DIR/dest.count" 2>/dev/null) || { echo "$STREAM_ID: no destination count"; return 1; }
+    case "$COUNT" in ''|*[!0-9]*) echo "$STREAM_ID: invalid destination count"; return 1 ;; esac
 
-    REQUESTED_STATE=$(cat "$REQUESTED_STATE_FILE" 2>/dev/null) || { echo "$PROGRAM_ID: no requested session state"; return 1; }
+    REQUESTED_STATE=$(cat "$REQUESTED_STATE_FILE" 2>/dev/null) || { echo "$STREAM_ID: no requested session state"; return 1; }
     case "$REQUESTED_STATE" in
         started|stopped) ;;
-        *) echo "$PROGRAM_ID: invalid requested session state"; return 1 ;;
+        *) echo "$STREAM_ID: invalid requested session state"; return 1 ;;
     esac
-    if [ "$REQUESTED_STATE" = "started" ] && ! active_filler_file >/dev/null; then
-        echo "$PROGRAM_ID: active session has no valid prepared filler"
+    # A condell stream (control/condell) has no filler; a legacy session needs its prepared one.
+    if [ "$REQUESTED_STATE" = "started" ] && [ ! -f "$CONTROL_DIR/condell" ] && ! active_filler_file >/dev/null; then
+        echo "$STREAM_ID: active session has no valid prepared filler"
         return 1
     fi
     if [ "$REQUESTED_STATE" = "started" ] && [ "$COUNT" -eq 0 ]; then
-        echo "$PROGRAM_ID: active session has no destination supervisors"
+        echo "$STREAM_ID: active session has no destination supervisors"
         return 1
     fi
 
     i=1
     while [ "$i" -le "$COUNT" ]; do
-        pid_alive "$PROGRAM_DIR/dest-$i.wrapper.pid" || { echo "$PROGRAM_ID: supervisor $i is dead"; return 1; }
+        pid_alive "$PROGRAM_DIR/dest-$i.wrapper.pid" || { echo "$STREAM_ID: supervisor $i is dead"; return 1; }
 
         state=$(cat "$PROGRAM_DIR/dest-$i.state" 2>/dev/null || echo unknown)
 
         if [ "$REQUESTED_STATE" = "stopped" ]; then
             if [ "$state" != "idle" ] || pid_alive "$PROGRAM_DIR/dest-$i.ffmpeg.pid"; then
-                echo "$PROGRAM_ID: supervisor $i is not idle while the session is stopped"
+                echo "$STREAM_ID: supervisor $i is not idle while the session is stopped"
                 return 1
             fi
             i=$((i + 1))
@@ -53,19 +54,19 @@ check_program() {
             continue
         fi
         if [ "$state" = "idle" ] || [ "$state" = "waiting" ]; then
-            echo "$PROGRAM_ID: supervisor $i is $state during an active media session"
+            echo "$STREAM_ID: supervisor $i is $state during an active media session"
             return 1
         fi
 
         if [ "$state" = "relaying" ] && ! pid_alive "$PROGRAM_DIR/dest-$i.ffmpeg.pid"; then
-            echo "$PROGRAM_ID: supervisor $i claims to be relaying but has no ffmpeg"
+            echo "$STREAM_ID: supervisor $i claims to be relaying but has no ffmpeg"
             return 1
         fi
 
         # Filler is healthy, but only if it is actually pushing. A filler-mode
         # supervisor with no ffmpeg is a starved outbound leg wearing a green badge.
         if [ "$state" = "filler" ] && ! pid_alive "$PROGRAM_DIR/dest-$i.ffmpeg.pid"; then
-            echo "$PROGRAM_ID: supervisor $i claims to be filling but has no ffmpeg"
+            echo "$STREAM_ID: supervisor $i claims to be filling but has no ffmpeg"
             return 1
         fi
 

@@ -27,13 +27,14 @@ set -u
 use_program "${1:?program identifier is required}" || exit 1
 IDX="${2:?destination index is required}"
 
-LOG_TAG="dest:$PROGRAM_ID:$IDX"
+LOG_TAG="dest:$STREAM_ID:$IDX"
 STATE_FILE="$PROGRAM_DIR/dest-$IDX.state"
 FFMPEG_PID_FILE="$PROGRAM_DIR/dest-$IDX.ffmpeg.pid"
+ERROR_FILE="$PROGRAM_DIR/dest-$IDX.error"
 
 DST="${CROCCANTE_DESTINATION_URL:-}"
 if [ -z "$DST" ]; then
-    echo "dest:$PROGRAM_ID:$IDX: CROCCANTE_DESTINATION_URL is not set in the supervisor environment" >&2
+    echo "dest:$STREAM_ID:$IDX: CROCCANTE_DESTINATION_URL is not set in the supervisor environment" >&2
     exit 1
 fi
 DEST_ID=$(cat "$PROGRAM_DIR/dest-$IDX.id")
@@ -98,7 +99,7 @@ while true; do
 
     if [ -n "${APPLICATION:-}" ]; then
         MODE=relaying
-        SRC="rtmp://127.0.0.1:1935/$APPLICATION/$PROGRAM_ID"
+        SRC="rtmp://127.0.0.1:1935/$APPLICATION/$STREAM_ID"
         log "relaying source to destination id: $DEST_ID"
     else
         MODE=filler
@@ -211,6 +212,8 @@ while true; do
         backoff=1
     else
         log "relay failed after ${elapsed}s (rc=$rc); retrying in ${backoff}s"
+        # The reason condell reports as the target's lastError. It names the exit, never the URL or key.
+        atomic_write "$ERROR_FILE" "output failed after ${elapsed}s (ffmpeg exit $rc); retrying in ${backoff}s"
         metric_inc "dest-$IDX.result-failure.total"
         metric_inc "dest-$IDX.retry.total"
         set_state "backoff"

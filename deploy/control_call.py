@@ -3,7 +3,10 @@
 Executed inside a croccante container by deploy/bluegreen.sh:
 
     docker exec -i croccante-<colour> python3 -c "$(cat control_call.py)" \
-        ACTION FILLER_VERSION KEY SEQUENCE PROGRAM_ID < selection.json
+        ACTION FILLER_VERSION KEY SEQUENCE STREAM_ID < selection.json
+
+STREAM_ID is the stream the colour carries through the one-release
+/v1/programs adapter (croccante#50-5).
 
 ACTION is one of:
   import  PUT destinations/{version} (validate and record the selection while

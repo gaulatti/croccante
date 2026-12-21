@@ -41,6 +41,8 @@ COPY as_aired_capture.py /usr/local/bin/as_aired_capture.py
 COPY capture_runtime.py /usr/local/bin/capture_runtime.py
 COPY recording_manifest.py /usr/local/bin/recording_manifest.py
 COPY mcp_*.py pompeii_client.py programs.py /usr/local/bin/
+# condell v1 distribute role: engine, wire codec and the deploy gate (croccante#50).
+COPY condell_*.py /usr/local/bin/
 COPY entrypoint.sh     /entrypoint.sh
 
 RUN chmod +x /entrypoint.sh /usr/local/bin/relay-*.sh /usr/local/bin/healthcheck.sh /usr/local/bin/control-server.py

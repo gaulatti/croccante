@@ -1,7 +1,8 @@
 #!/bin/sh
 # Container entrypoint: initialize private state and hand PID 1 to nginx.
-# Programs are created by their first authenticated PUT on the control API.
-# Destination resolution and supervisor creation happen atomically at Start.
+# Streams exist only as live condell orders (croccante#50-1), or as programs of
+# the one-release /v1/programs adapter. Nothing is re-adopted after a restart:
+# the clients re-apply their orders.
 set -eu
 umask 077
 
@@ -21,8 +22,7 @@ fi
 
 mkdir -p "$FILLER_STORE_DIR"
 
-# Durable lifecycle record (requested state, identities, filler version, destination references; never a
-# resolved URL). A persisted session is re-adopted by control-server, not here (croccante#48-2).
+# No stream state is durable. control-server removes session records an older image left here.
 mkdir -p "${CROCCANTE_STATE_DIR:-/var/lib/croccante/state}"
 
 # The lifecycle surface is a separate process so nginx remains the RTMP PID 1.

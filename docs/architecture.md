@@ -12,7 +12,7 @@ Alana ─► nginx-rtmp (app "ingest",  ──────├─► program-a de
          stream = program ID)             └─► program-b destination 1 ...
          │  on_publish / on_publish_done
          ▼  (loopback HTTP to the control server)
-   control server: admits (program, token) ──► programs/<id>/publisher marker
+   control server: admits (stream, PAT)   ──► programs/<id>/publisher marker
                                                ▲ polled by one supervisor per
                                                │ (program, destination)
 ```
@@ -37,17 +37,16 @@ out to its destination.
   and metrics. Start, Stop, filler switch, publisher loss and supervisor failure
   touch only that directory. Supervisors are keyed by `(programId, destinationId)`.
   Each program has its own command lock.
-- **Publishing.** A publisher connects to `rtmp://<host>:1935/ingest/<programId>`
-  and passes that program's publish token as the `token` argument. nginx calls
-  `POST /internal/publish-auth` on loopback with `name`, `app` and `token`. The
-  control server answers `200` only for a known program, the `ingest` or `live`
-  application, and that program's token, compared in constant time. Anything else
-  is `403`, and nginx drops the publisher. `application live` remains as an alias
-  for one release, on the same rules.
-- **Tokens.** The token is the `token` field of the Secrets Manager secret
-  `croccante/programs/<programId>/publish-token`, read at `AWSCURRENT`. It is cached
-  for at most 60 seconds. An unreadable secret refuses the publisher and is not
-  cached.
+- **Publishing.** A publisher connects to `rtmp://<host>:1935/ingest/<streamId>?key=<PAT>`.
+  nginx calls `POST /internal/publish-auth` on loopback with `name`, `app` and
+  `key`. The control server answers `200` only for the `ingest` or `live`
+  application and a PAT the Authorizer (`CONDELL_AUTHORIZER_URL`, Pompeii's
+  `Authorize`) allows `condell:stream:publish`, within condell#1 rules 4 and 5
+  (one publisher; publish matches holder). Anything else is `403`, and nginx drops
+  the publisher. `application live` remains as an alias for one release.
+- **Keys.** There is no per-program publish secret (croccante#50-2). Authorizer
+  decisions are cached for at most 30 seconds, keyed by token hash and
+  permission. No key is logged or returned in a status.
 - **Publisher end.** `publish-done` clears a program's marker only when the
   application it names matches the admitted one.
 - **As-aired capture.** Each program records under `as-aired/<programId>/`. The

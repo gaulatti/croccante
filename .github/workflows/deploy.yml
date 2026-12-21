@@ -178,13 +178,14 @@ jobs:
           # Pinned by digest: the pulled image is exactly the one the build job pushed.
           IMAGE_REF:  ${{ env.IMAGE }}@${{ needs.build.outputs.digest }}
           IMAGE_LATEST: ${{ env.IMAGE }}:latest
-          PROGRAM_ID: ${{ vars.PROGRAM_ID }}
           AWS_REGION: ${{ vars.AWS_REGION }}
+          # Optional: the condell Authorizer (Pompeii's Authorize). Empty means the image default.
+          CONDELL_AUTHORIZER_URL: ${{ vars.CONDELL_AUTHORIZER_URL }}
         with:
           host:        ${{ secrets.SERVER_HOST }}
           username:    ${{ secrets.SERVER_USER }}
           key:         ${{ secrets.SERVER_SSH_KEY }}
-          envs: GHCR_TOKEN,GHCR_USER,IMAGE_REF,IMAGE_LATEST,PROGRAM_ID,AWS_REGION
+          envs: GHCR_TOKEN,GHCR_USER,IMAGE_REF,IMAGE_LATEST,AWS_REGION,CONDELL_AUTHORIZER_URL
           # The deploy host's login shell may be fish, so the script runs under
           # sh explicitly (the Palazzo pattern). It must contain no single quote.
           script: |
@@ -199,20 +200,29 @@ jobs:
               eval "value=\${$1:-}"
               [ -n "$value" ] || fail "required variable $1 is not set on the deploy host or in the workflow env"
             }
+            # Preflight (croccante#50-4): every missing host file is named, not only the first.
+            missing_files=""
             require_file() {
-              [ -s "$1" ] || fail "required file $1 is missing or empty on the deploy host"
+              [ -s "$1" ] && return 0
+              echo "::error::required file $1 is missing or empty on the deploy host" >&2
+              missing_files="$missing_files $1"
             }
 
             cleanup() { docker logout ghcr.io >/dev/null 2>&1 || true; }
             trap cleanup EXIT
 
             step "checking required variables"
-            for name in GHCR_TOKEN GHCR_USER IMAGE_REF IMAGE_LATEST PROGRAM_ID AWS_REGION; do
+            for name in GHCR_TOKEN GHCR_USER IMAGE_REF IMAGE_LATEST AWS_REGION; do
               require_var "$name"
             done
             step "checking required files"
+            # control-token: the private control API; aws-credentials: keyRef targets
+            # (Secrets Manager); condell-admin-token: the condell:stream:admin PAT the
+            # on-air gate lists every stream with.
             require_file /opt/croccante/control-token
             require_file /opt/croccante/aws-credentials
+            require_file /opt/croccante/condell-admin-token
+            [ -z "$missing_files" ] || fail "preflight: missing host files:$missing_files"
 
             step "logging in to ghcr.io"
             echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin || fail "docker login to ghcr.io"
@@ -226,34 +236,29 @@ jobs:
             step "checking the host files and variables"
             test -s /opt/croccante/control-token || fail "missing or empty /opt/croccante/control-token"
             test -s /opt/croccante/aws-credentials || fail "missing or empty /opt/croccante/aws-credentials"
-            test -n "$PROGRAM_ID" || fail "PROGRAM_ID is not set"
+            test -s /opt/croccante/condell-admin-token || fail "missing or empty /opt/croccante/condell-admin-token"
             test -n "$AWS_REGION" || fail "AWS_REGION is not set"
 
             step "preparing the host directories and the broadcast-control network"
             mkdir -p /opt/croccante/fillers /opt/croccante/as-aired /opt/croccante/state || fail "mkdir /opt/croccante/fillers /opt/croccante/as-aired /opt/croccante/state"
             docker network inspect broadcast-control >/dev/null 2>&1 || docker network create broadcast-control >/dev/null || fail "docker network create broadcast-control"
 
-            # croccante#39: never replace a container that is carrying picture.
-            # The running container answers on its private control API. An image
-            # older than 59cb20e has no on-air route (404) and is let through once.
-            step "checking whether the running relay is on air"
+            # croccante#39 and #50-4: never replace a container that is carrying picture.
+            # The gate inside the running container calls condell StreamControl List
+            # with all_holders (condell:stream:admin) and holds the swap while any
+            # stream is on air. An image without the gate is let through once.
+            step "checking whether any stream is on air"
             if docker inspect croccante >/dev/null 2>&1; then
-              ON_AIR=$(docker exec croccante python3 -c "
-            import json, os, urllib.error, urllib.parse, urllib.request
-            token = open(\"/run/secrets/croccante-control-token\").read().strip()
-            url = \"http://127.0.0.1:8081/v1/programs/\" + urllib.parse.quote(os.environ[\"PROGRAM_ID\"], safe=\"\") + \"/on-air\"
-            request = urllib.request.Request(url, headers={\"Authorization\": \"Bearer \" + token})
-            try:
-                state = json.load(urllib.request.urlopen(request, timeout=5))
-                print(\"safe\" if state[\"safeToReplace\"] else \"on-air:\" + str(state[\"mode\"]))
-            except urllib.error.HTTPError as error:
-                print(\"no-endpoint\" if error.code == 404 else \"error:\" + str(error.code))
-            " 2>/dev/null || echo "error:exec")
-              case "$ON_AIR" in
-                safe) echo "relay is not on air" ;;
-                no-endpoint) echo "::warning::running image predates the on-air route; replacing it once" ;;
-                on-air:*) fail "deferred: the relay is on air (${ON_AIR#on-air:}); re-run after the broadcast" ;;
-                *) fail "could not read the on-air status ($ON_AIR); refusing to replace the container" ;;
+              if docker exec croccante test -f /usr/local/bin/condell_gate.py >/dev/null 2>&1; then
+                GATE=$(docker exec croccante python3 /usr/local/bin/condell_gate.py 2>/dev/null || true)
+              else
+                GATE=no-gate
+              fi
+              case "$GATE" in
+                safe) echo "no stream is on air" ;;
+                no-gate) echo "::warning::running image predates the condell gate; replacing it once" ;;
+                on-air:*) fail "deferred: streams are on air (${GATE#on-air:}); re-run after the broadcast" ;;
+                *) fail "could not read the stream list (${GATE:-no answer}); refusing to replace the container" ;;
               esac
             else
               echo "no croccante container is running"
@@ -269,13 +274,14 @@ jobs:
               --name croccante \
               --restart unless-stopped \
               --network broadcast-control \
-              -e PROGRAM_ID="$PROGRAM_ID" \
               -e AWS_REGION="$AWS_REGION" \
+              -e CONDELL_AUTHORIZER_URL="${CONDELL_AUTHORIZER_URL:-}" \
               -e CROCCANTE_ENVIRONMENT=production \
               -e DESTINATION_SECRET_PROVIDER=aws \
               -e AWS_SHARED_CREDENTIALS_FILE=/run/secrets/aws-credentials \
               --mount type=bind,src=/opt/croccante/control-token,dst=/run/secrets/croccante-control-token,readonly \
               --mount type=bind,src=/opt/croccante/aws-credentials,dst=/run/secrets/aws-credentials,readonly \
+              --mount type=bind,src=/opt/croccante/condell-admin-token,dst=/run/secrets/condell-admin-token,readonly \
               --mount type=bind,src=/opt/croccante/fillers,dst=/var/lib/croccante/fillers \
               --mount type=bind,src=/opt/croccante/as-aired,dst=/var/lib/croccante/as-aired \
               --mount type=bind,src=/opt/croccante/state,dst=/var/lib/croccante/state \

@@ -11,7 +11,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 const workflow = readFileSync(new URL("../../.github/workflows/deploy.yml", import.meta.url), "utf8");
-const REQUIRED = ["GHCR_TOKEN", "GHCR_USER", "IMAGE_REF", "IMAGE_LATEST", "PROGRAM_ID", "AWS_REGION"];
+const REQUIRED = ["GHCR_TOKEN", "GHCR_USER", "IMAGE_REF", "IMAGE_LATEST", "AWS_REGION"];
+const HOST_FILES = ["control-token", "aws-credentials", "condell-admin-token"];
 
 // The `script: |` block of the appleboy/ssh-action step, de-indented.
 function remoteScript(text) {
@@ -68,35 +69,44 @@ test("every step announces itself, and a missing required variable fails naming 
   const docker = join(dir, "docker");
   writeFileSync(docker, `#!/bin/sh\necho "docker $*" >> "${dir}/calls"\nexit 0\n`);
   chmodSync(docker, 0o755);
-  const env = { PATH: `${dir}:${process.env.PATH}`, GHCR_TOKEN: "t", GHCR_USER: "u", IMAGE_REF: "i", IMAGE_LATEST: "l", AWS_REGION: "r" };
+  const env = { PATH: `${dir}:${process.env.PATH}`, GHCR_TOKEN: "t", GHCR_USER: "u", IMAGE_REF: "i", IMAGE_LATEST: "l" };
   const result = spawnSync("sh", [script], { env, encoding: "utf8" });
-  assert.notEqual(result.status, 0, "a missing PROGRAM_ID fails the script");
-  assert.match(result.stderr, /required variable PROGRAM_ID is not set/, "the failure names the variable");
+  assert.notEqual(result.status, 0, "a missing AWS_REGION fails the script");
+  assert.match(result.stderr, /required variable AWS_REGION is not set/, "the failure names the variable");
   assert.match(result.stdout, /==> checking required variables/, "the step is announced");
   // The only docker call allowed is the logout in the EXIT trap; nothing pulls, stops or runs.
   const calls = readFileSync(join(dir, "calls"), "utf8").trim().split("\n");
   assert.deepEqual(calls.filter((call) => !call.startsWith("docker logout")), [], "no pull, stop or run happened");
 });
 
-test("a missing host credential file fails naming the file, before any container is touched (dry run, docker stubbed)", () => {
+test("every missing host file is named, before any container is touched (dry run, docker stubbed)", () => {
   const body = wrappedBody(remoteScript(workflow));
   const dir = mkdtempSync(join(tmpdir(), "croccante-file-"));
-  // Point the two host paths at the temporary directory: the control token is absent, the credentials present.
+  // Point the host paths at the temporary directory: only the AWS credentials are present.
   writeFileSync(join(dir, "aws-credentials"), "[default]\n");
+  let rewritten = body;
+  for (const name of HOST_FILES) rewritten = rewritten.replaceAll(`/opt/croccante/${name}`, join(dir, name));
   const script = join(dir, "deploy.sh");
-  writeFileSync(
-    script,
-    body
-      .replaceAll("/opt/croccante/control-token", join(dir, "control-token"))
-      .replaceAll("/opt/croccante/aws-credentials", join(dir, "aws-credentials")) + "\n",
-  );
+  writeFileSync(script, rewritten + "\n");
   const docker = join(dir, "docker");
   writeFileSync(docker, `#!/bin/sh\necho "docker $*" >> "${dir}/calls"\nexit 0\n`);
   chmodSync(docker, 0o755);
-  const env = { PATH: `${dir}:${process.env.PATH}`, GHCR_TOKEN: "t", GHCR_USER: "u", IMAGE_REF: "i", IMAGE_LATEST: "l", PROGRAM_ID: "p", AWS_REGION: "r" };
+  const env = { PATH: `${dir}:${process.env.PATH}`, GHCR_TOKEN: "t", GHCR_USER: "u", IMAGE_REF: "i", IMAGE_LATEST: "l", AWS_REGION: "r" };
   const result = spawnSync("sh", [script], { env, encoding: "utf8" });
-  assert.notEqual(result.status, 0, "a missing control token fails the script");
-  assert.match(result.stderr, new RegExp(`required file ${join(dir, "control-token")} is missing or empty`), "the failure names the file");
+  assert.notEqual(result.status, 0, "missing host files fail the script");
+  for (const name of ["control-token", "condell-admin-token"]) {
+    assert.match(result.stderr, new RegExp(`required file ${join(dir, name)} is missing or empty`), `the failure names ${name}`);
+  }
+  assert.doesNotMatch(result.stderr, new RegExp(`required file ${join(dir, "aws-credentials")}`), "a present file is not named");
   const calls = existsSync(join(dir, "calls")) ? readFileSync(join(dir, "calls"), "utf8").trim().split("\n") : [];
   assert.deepEqual(calls.filter((call) => !call.startsWith("docker logout")), [], "no login, pull, stop or run happened");
+});
+
+test("no deploy step reads PROGRAM_ID; the on-air gate lists every stream through condell (croccante#50-4)", () => {
+  assert.equal(workflow.includes("PROGRAM_ID"), false);
+  const body = wrappedBody(remoteScript(workflow));
+  assert.match(body, /python3 \/usr\/local\/bin\/condell_gate\.py/);
+  assert.match(body, /on-air:\*\) fail "deferred/);
+  assert.ok(body.indexOf("condell_gate.py") < body.indexOf("docker stop croccante"), "the gate runs before the stop");
+  assert.match(body, /dst=\/run\/secrets\/condell-admin-token,readonly/);
 });
