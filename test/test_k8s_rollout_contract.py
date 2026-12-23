@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static contract checks for the Kubernetes blue/green Rollout (croccante#51-2).
+"""Static contract checks for the Kubernetes blue/green Rollout (croccante#51-2, croccante#52).
 
 Stdlib unittest only. The checks read the committed manifests, the overlays and the
 runbook as text. They open no network, database, cache or cluster connection, and
@@ -8,8 +8,10 @@ without PyYAML. Anything outside that subset raises, so a misread cannot pass si
 
 Platform facts (croccante#51, Helix namespace croccante): ResourceQuota requests.cpu 4,
 requests.memory 8Gi, 10 PVCs; LimitRange default requests 100m/128Mi and limits 2/2Gi.
-The class 3 boundary is asserted too: no control-token or handover-token mounts, no
-analysis objects and no 8081 ingress until the owner ruling is recorded.
+The pinned chain contract v1 (croccante#52) is asserted: the control-token and
+handover-token ExternalSecrets and mounts, condell on NodePort 31951 of the active Service,
+RTMP ingress from namespace alana, and egress to Copacabana at 192.168.0.99/32:1935. The
+promotion analysis boundary still holds: no analysis objects, no Jobs, no 8081 ingress.
 """
 
 from __future__ import annotations
@@ -24,6 +26,18 @@ BASE = K8S / "base"
 HELIX = K8S / "overlays" / "helix"
 CUMULUS = K8S / "overlays" / "cumulus-emergency"
 OPERATIONS = ROOT / "docs" / "operations.md"
+ENTRYPOINT = ROOT / "entrypoint.sh"
+CONTROL_SERVER = ROOT / "control-server.py"
+CONDELL_RUNTIME = ROOT / "condell_runtime.py"
+
+# Pinned chain contract v1 (croccante#52).
+CONTROL_TOKEN_PATH = "/run/secrets/croccante-control-token"
+HANDOVER_TOKEN_PATH = "/run/secrets/croccante-handover-token"
+CONDELL_PORT = 50051
+CONDELL_NODE_PORT = 31951
+INGEST_NODE_PORT = 31935
+LAN = "192.168.0.0/16"
+COPACABANA = "192.168.0.99/32"
 
 IMAGE = "ghcr.io/gaulatti/croccante"
 NAMESPACE = "croccante"
@@ -322,7 +336,7 @@ class RolloutContractTests(unittest.TestCase):
     def test_single_container_image_and_ports(self):
         container = _container(self.rollout)
         self.assertEqual(container["image"].rsplit(":", 1)[0], IMAGE)
-        self.assertEqual([port["containerPort"] for port in container["ports"]], [1935, 8081])
+        self.assertEqual([port["containerPort"] for port in container["ports"]], [1935, 8081, CONDELL_PORT])
         self.assertEqual(self.rollout["spec"]["template"]["spec"]["serviceAccountName"], "croccante")
 
     def test_environment_contract(self):
@@ -332,10 +346,20 @@ class RolloutContractTests(unittest.TestCase):
             {
                 "AWS_REGION": "us-east-1",
                 "AWS_SHARED_CREDENTIALS_FILE": "/run/secrets/aws/credentials",
+                "CONDELL_GRPC_BIND": f"0.0.0.0:{CONDELL_PORT}",
+                "CONDELL_AUTHORIZER_URL": "api.pompeii.gaulatti.com:443",
                 "CROCCANTE_ENVIRONMENT": "production",
                 "DESTINATION_SECRET_PROVIDER": "aws",
+                "HANDOVER_TOKEN_FILE": HANDOVER_TOKEN_PATH,
             },
         )
+
+    def test_authorizer_is_the_image_default(self):
+        """CONDELL_AUTHORIZER_URL is unset in the repository, so the pinned value is the image default."""
+        environment = {item["name"]: item.get("value") for item in _container(self.rollout)["env"]}
+        match = re.search(r'^DEFAULT_AUTHORIZER = "([^"]+)"$', _read(CONDELL_RUNTIME), re.MULTILINE)
+        self.assertIsNotNone(match)
+        self.assertEqual(environment["CONDELL_AUTHORIZER_URL"], match.group(1))
 
     def test_requests_and_limits_fit_limitrange(self):
         resources = _container(self.rollout)["resources"]
@@ -354,7 +378,7 @@ class RolloutContractTests(unittest.TestCase):
         spec = self.rollout["spec"]["template"]["spec"]
         volumes = {volume["name"]: volume for volume in spec["volumes"]}
         mounts = {mount["name"]: mount for mount in _container(self.rollout)["volumeMounts"]}
-        self.assertEqual(set(volumes), {"state", "as-aired", "fillers", "aws-credentials"})
+        self.assertEqual(set(volumes), {"state", "as-aired", "fillers", "aws-credentials", "control-token", "handover-token"})
         self.assertEqual(
             {name: mount["mountPath"] for name, mount in mounts.items()},
             {
@@ -362,6 +386,8 @@ class RolloutContractTests(unittest.TestCase):
                 "as-aired": "/var/lib/croccante/as-aired",
                 "fillers": "/var/lib/croccante/fillers",
                 "aws-credentials": "/run/secrets/aws",
+                "control-token": CONTROL_TOKEN_PATH,
+                "handover-token": HANDOVER_TOKEN_PATH,
             },
         )
         self.assertIs(mounts["fillers"]["readOnly"], True)
@@ -383,16 +409,38 @@ class ServiceAndNetworkContractTests(unittest.TestCase):
     def setUp(self):
         objects = _base_objects()
         services = {item["metadata"]["name"]: item for item in objects if item.get("kind") == "Service"}
+        self.services = services
         self.ingest = services["croccante-ingest"]
         self.preview = services["croccante-preview"]
         self.policy = _one(objects, "NetworkPolicy")
-        self.external_secret = _one(objects, "ExternalSecret")
+        self.external_secrets = {item["metadata"]["name"]: item for item in objects if item.get("kind") == "ExternalSecret"}
+        self.external_secret = self.external_secrets["croccante-aws"]
         self.pvc = _one(objects, "PersistentVolumeClaim")
         self.service_account = _one(objects, "ServiceAccount")
 
-    def test_ingest_is_nodeport_31935_to_1935(self):
+    def test_ingest_is_nodeport_31935_rtmp_and_31951_condell(self):
         self.assertEqual(self.ingest["spec"]["type"], "NodePort")
-        self.assertEqual(self.ingest["spec"]["ports"], [{"name": "rtmp", "protocol": "TCP", "port": 1935, "targetPort": 1935, "nodePort": 31935}])
+        self.assertEqual(
+            self.ingest["spec"]["ports"],
+            [
+                {"name": "rtmp", "protocol": "TCP", "port": 1935, "targetPort": 1935, "nodePort": INGEST_NODE_PORT},
+                {"name": "condell", "protocol": "TCP", "port": CONDELL_PORT, "targetPort": CONDELL_PORT, "nodePort": CONDELL_NODE_PORT},
+            ],
+        )
+
+    def test_condell_nodeport_follows_the_active_colour(self):
+        """condell is on the Rollout's activeService, and no other Service reaches its port."""
+        self.assertEqual(_rollout()["spec"]["strategy"]["blueGreen"]["activeService"], "croccante-ingest")
+        for name, service in self.services.items():
+            if name == "croccante-ingest":
+                continue
+            self.assertNotIn(CONDELL_PORT, [port["port"] for port in service["spec"]["ports"]], name)
+
+    def test_nodeports_keep_the_client_address_and_stay_below_the_ephemeral_range(self):
+        self.assertEqual(self.ingest["spec"]["externalTrafficPolicy"], "Local")
+        for port in self.ingest["spec"]["ports"]:
+            self.assertGreaterEqual(port["nodePort"], 30000)
+            self.assertLess(port["nodePort"], 32768)
 
     def test_preview_is_internal_1935_and_8081(self):
         self.assertEqual(self.preview["spec"]["type"], "ClusterIP")
@@ -402,18 +450,55 @@ class ServiceAndNetworkContractTests(unittest.TestCase):
         for service in (self.ingest, self.preview):
             self.assertEqual(service["spec"]["selector"], {"app": "croccante"})
 
-    def test_network_policy_admits_rtmp_only_from_the_lan(self):
+    def test_network_policy_ingress_is_rtmp_from_alana_and_lan_and_condell_from_lan(self):
         self.assertEqual(self.policy["spec"]["policyTypes"], ["Ingress", "Egress"])
         ingress = self.policy["spec"]["ingress"]
-        self.assertEqual(len(ingress), 1)
-        self.assertEqual(ingress[0]["from"], [{"ipBlock": {"cidr": "192.168.0.0/16"}}])
+        self.assertEqual(len(ingress), 2)
+        self.assertEqual(
+            ingress[0]["from"],
+            [
+                {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "alana"}}},
+                {"ipBlock": {"cidr": LAN}},
+            ],
+        )
         self.assertEqual(ingress[0]["ports"], [{"protocol": "TCP", "port": 1935}])
-        self.assertEqual(self.policy["spec"]["egress"], [{}])
+        self.assertEqual(ingress[1]["from"], [{"ipBlock": {"cidr": LAN}}])
+        self.assertEqual(ingress[1]["ports"], [{"protocol": "TCP", "port": CONDELL_PORT}])
+
+    def test_network_policy_egress_is_copacabana_dns_and_https(self):
+        egress = self.policy["spec"]["egress"]
+        self.assertNotIn({}, egress)
+        self.assertEqual(
+            egress,
+            [
+                {"to": [{"ipBlock": {"cidr": COPACABANA}}], "ports": [{"protocol": "TCP", "port": 1935}]},
+                {
+                    "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}}],
+                    "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}],
+                },
+                {"to": [{"ipBlock": {"cidr": "0.0.0.0/0"}}], "ports": [{"protocol": "TCP", "port": 443}]},
+            ],
+        )
 
     def test_network_policy_has_no_ingress_to_control_port(self):
         for rule in self.policy["spec"]["ingress"]:
             for port in rule.get("ports", []):
                 self.assertNotEqual(port["port"], 8081)
+
+    def test_external_secrets_are_aws_credentials_and_both_tokens(self):
+        self.assertEqual(sorted(self.external_secrets), ["croccante-aws", "croccante-control-token", "croccante-handover-token"])
+
+    def test_token_external_secrets_use_aws_sm_and_remote_key_only(self):
+        expected = {
+            "croccante-control-token": "k8s/croccante/control-token",
+            "croccante-handover-token": "k8s/croccante/handover-token",
+        }
+        for name, key in expected.items():
+            spec = self.external_secrets[name]["spec"]
+            self.assertEqual(spec["secretStoreRef"], {"kind": "ClusterSecretStore", "name": "aws-sm"}, name)
+            self.assertEqual(spec["target"], {"name": name, "creationPolicy": "Owner"}, name)
+            self.assertNotIn("dataFrom", spec, name)
+            self.assertEqual(spec["data"], [{"secretKey": "token", "remoteRef": {"key": key}}], name)
 
     def test_external_secret_uses_aws_sm_and_remote_key_only(self):
         self.assertEqual(self.external_secret["metadata"]["name"], "croccante-aws")
@@ -461,8 +546,42 @@ class HelixQuotaTests(unittest.TestCase):
         self.assertLessEqual(total, QUOTA_PVCS)
 
 
-class ClassThreeBoundaryTests(unittest.TestCase):
-    """The control-token, handover-token, analysis and 8081-ingress work waits for the owner ruling."""
+class TokenMountContractTests(unittest.TestCase):
+    """croccante#52-1: both tokens are mounted read-only, as single files, at the paths the relay reads."""
+
+    def setUp(self):
+        rollout = _rollout()
+        self.volumes = {volume["name"]: volume for volume in rollout["spec"]["template"]["spec"]["volumes"]}
+        self.mounts = {mount["name"]: mount for mount in _container(rollout)["volumeMounts"]}
+        self.environment = {item["name"]: item.get("value") for item in _container(rollout)["env"]}
+
+    def test_control_token_is_mounted_where_entrypoint_reads_it(self):
+        match = re.search(r'CONTROL_TOKEN_FILE="\$\{CONTROL_TOKEN_FILE:-([^}]+)\}"', _read(ENTRYPOINT))
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(1), CONTROL_TOKEN_PATH)
+        self.assertIn(f'os.environ.get("CONTROL_TOKEN_FILE", "{CONTROL_TOKEN_PATH}")', _read(CONTROL_SERVER))
+        self.assertNotIn("CONTROL_TOKEN_FILE", self.environment)
+        self.assertEqual(self.mounts["control-token"], {"name": "control-token", "mountPath": CONTROL_TOKEN_PATH, "subPath": "token", "readOnly": True})
+
+    def test_handover_token_is_mounted_where_handover_token_file_points(self):
+        self.assertIn('os.environ.get("HANDOVER_TOKEN_FILE", "")', _read(CONTROL_SERVER))
+        self.assertEqual(self.environment["HANDOVER_TOKEN_FILE"], HANDOVER_TOKEN_PATH)
+        self.assertEqual(self.mounts["handover-token"], {"name": "handover-token", "mountPath": HANDOVER_TOKEN_PATH, "subPath": "token", "readOnly": True})
+
+    def test_token_volumes_are_the_external_secret_targets_and_owner_read_only(self):
+        for name in ("control-token", "handover-token"):
+            # 256 is octal 0400.
+            self.assertEqual(self.volumes[name], {"name": name, "secret": {"secretName": f"croccante-{name}", "defaultMode": 256}})
+
+    def test_no_secret_value_is_committed(self):
+        for path in sorted(K8S.rglob("*.yaml")):
+            text = _read(path)
+            self.assertNotIn("kind: Secret\n", text, path)
+            self.assertIsNone(re.search(r"\b[0-9a-f]{64}\b", text), path)
+
+
+class PromotionAnalysisBoundaryTests(unittest.TestCase):
+    """Analysis, Jobs and 8081 ingress are not part of croccante#52: promotion stays manual."""
 
     def _wiring_text(self):
         """Manifest text without comment lines: comments may name the boundary, wiring may not."""
@@ -475,10 +594,7 @@ class ClassThreeBoundaryTests(unittest.TestCase):
         text = self._wiring_text()
         for token in tokens:
             if token in text:
-                self.fail(f"class 3 boundary: {token!r} is wired in deploy/k8s")
-
-    def test_no_control_or_handover_credentials_are_wired(self):
-        self._assert_absent(("CONTROL_TOKEN", "HANDOVER_TOKEN", "control-token", "handover-token"))
+                self.fail(f"promotion analysis boundary: {token!r} is wired in deploy/k8s")
 
     def test_no_analysis_or_job_objects(self):
         self._assert_absent(("prePromotionAnalysis", "postPromotionAnalysis", "AnalysisTemplate", "kind: Job"))
@@ -493,6 +609,15 @@ class OperationsRunbookTests(unittest.TestCase):
 
     def test_kubernetes_section_exists(self):
         self.assertIn("## Kubernetes Rollout (croccante#51-2)", self.text)
+
+    def test_runbook_names_the_chain_contract(self):
+        section = self.text.split("## Kubernetes Rollout (croccante#51-2)", 1)[1].split("\n## ", 1)[0]
+        for phrase in ("31951", "31935", "k8s/croccante/control-token", "k8s/croccante/handover-token", COPACABANA, "alana"):
+            self.assertIn(phrase, section, phrase)
+
+    def test_runbook_has_no_ssh_deploy(self):
+        for phrase in ("/opt/croccante/control-token", "SERVER_SSH_KEY", "target=ssh", "target=kubernetes"):
+            self.assertNotIn(phrase, self.text, phrase)
 
     def test_promote_abort_and_undo_commands(self):
         for command in ("kubectl argo rollouts promote croccante", "kubectl argo rollouts abort croccante", "kubectl argo rollouts undo croccante"):
@@ -510,37 +635,32 @@ def _code_lines(text: str) -> str:
 
 
 class DeployWorkflowContractTests(unittest.TestCase):
-    """deploy.yml (croccante#51-2): the Kubernetes job is manual, digest-pinned and on the Helix pool.
+    """deploy.yml (croccante#52-3): pushes deploy to Kubernetes; the SSH path is retired.
 
-    The SSH job stays the default and is not changed beyond excluding target=kubernetes. The file is read as
-    text: deploy.yml uses block scalars that the loader above rejects, and no YAML library is needed.
+    The file is read as text: deploy.yml uses block scalars that the loader above rejects, and no YAML
+    library is needed. .github/tests/deploy-gate.test.mjs evaluates the job gates with GitHub's engine.
     """
 
     WORKFLOW = ROOT / ".github" / "workflows" / "deploy.yml"
 
     def setUp(self):
         self.text = _read(self.WORKFLOW)
-        after_ssh = self.text.split("\n  deploy:\n", 1)[1]
-        self.ssh = after_ssh.split("\n  deploy-kubernetes:\n", 1)[0]
-        self.kubernetes = after_ssh.split("\n  deploy-kubernetes:\n", 1)[1]
+        self.kubernetes = self.text.split("\n  deploy-kubernetes:\n", 1)[1]
         self.kubernetes_code = _code_lines(self.kubernetes)
 
-    def test_target_input_defaults_to_ssh(self):
-        self.assertIn("        type: choice\n        options: [ssh, kubernetes]\n        default: ssh\n", self.text)
+    def test_target_input_is_kept_only_for_cumulus_emergency(self):
+        self.assertIn("        type: choice\n        options: [helix, cumulus-emergency]\n        default: helix\n", self.text)
 
-    def test_kubernetes_job_is_manual_only(self):
+    def test_kubernetes_job_runs_on_push_and_dispatch(self):
         header = self.kubernetes.split("    runs-on:", 1)[0]
-        self.assertIn("github.event_name == 'workflow_dispatch'", header)
-        self.assertIn("github.event.inputs.target == 'kubernetes'", header)
+        self.assertIn("(github.event_name == 'workflow_dispatch' || github.event_name == 'push')", header)
+        self.assertIn("github.event.inputs.target != 'cumulus-emergency'", header)
+        self.assertIn("needs.build.outputs.shipped == 'true'", header)
 
-    def test_ssh_job_excludes_kubernetes_and_keeps_its_runner(self):
-        self.assertIn("github.event.inputs.target != 'kubernetes'", self.ssh.split("    runs-on:", 1)[0])
-        self.assertIn("    runs-on: ubuntu-latest\n", self.ssh)
-        self.assertIn("    needs: build\n", self.ssh)
-        # croccante#50-4: the SSH deploy no longer needs a program id; the
-        # on-air gate lists every stream through condell instead.
-        self.assertNotIn("PROGRAM_ID", self.ssh)
-        self.assertIn("condell", self.ssh)
+    def test_ssh_deploy_is_retired(self):
+        self.assertNotIn("\n  deploy:\n", self.text)
+        for token in ("/opt/croccante", "appleboy/ssh-action", "SERVER_HOST", "SERVER_SSH_KEY", "docker run"):
+            self.assertNotIn(token, self.text, token)
 
     def test_kubernetes_job_runs_on_helix_pool_with_production_kubeconfig(self):
         self.assertIn("    runs-on: helix-deploy\n", self.kubernetes)
@@ -556,14 +676,13 @@ class DeployWorkflowContractTests(unittest.TestCase):
         self.assertIn("kubectl apply -k deploy/k8s/overlays/helix", self.kubernetes_code)
         self.assertIn("kubectl argo rollouts status croccante -n croccante", self.kubernetes_code)
 
-    def test_kubernetes_job_never_promotes_and_leaves_class_three_out(self):
-        for token in ("kubectl argo rollouts promote", "control-token", "handover", "/internal/", "kind: Job"):
+    def test_kubernetes_job_never_promotes_or_calls_the_handover_api(self):
+        for token in ("kubectl argo rollouts promote", "/internal/", "kind: Job"):
             self.assertNotIn(token, self.kubernetes_code, token)
 
     def test_no_promotion_job_and_no_smoke_script(self):
         self.assertNotIn("\n  promotion:", self.text)
         self.assertNotIn("smoke.sh", self.text)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -59,7 +59,7 @@ test('CI verification requires only the quick unit job and fails closed; the rel
   assert.equal(deploy.jobs.promotion, undefined);
   assert.doesNotMatch(JSON.stringify([workflow, deploy]), /smoke\.sh/);
   assert.equal(deploy.jobs.build.needs, undefined);
-  assert.equal(deploy.jobs.deploy.needs, 'build');
+  assert.equal(deploy.jobs['deploy-kubernetes'].needs, 'build');
   const step = workflow.jobs.verify.steps[0];
   assert.equal(step.name, 'Require passing unit and relay runtime checks');
   assert.match(step.run, /^test "\$UNIT_RESULT" = success$/);
@@ -160,8 +160,8 @@ test('the scored route, repair bound, protected purpose and deployment handoff r
   assert.deepEqual(deploy.on.push.paths, config.deployment.paths.map(path => path.endsWith('/') ? path + '**' : path));
   assert.equal(deploy.concurrency.group, '${{ github.workflow }}-${{ github.ref }}');
   assert.equal(deploy.concurrency['cancel-in-progress'], false);
-  assert.equal(deploy.jobs.deploy.concurrency.group, 'croccante-production');
-  assert.equal(deploy.jobs.deploy.concurrency['cancel-in-progress'], false);
+  assert.equal(deploy.jobs['deploy-kubernetes'].concurrency.group, 'croccante-production');
+  assert.equal(deploy.jobs['deploy-kubernetes'].concurrency['cancel-in-progress'], false);
   // Anything that replaces the live relay needs the owner's explicit confirmation.
   for (const path of [...config.deployment.paths, '.github/workflows/deploy.yml']) assert.ok(config.sensitive_paths.includes(path), path);
   assert.ok(!config.deployment.paths.includes('.github/workflows/deploy.yml'));
