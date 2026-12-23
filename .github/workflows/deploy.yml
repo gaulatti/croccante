@@ -30,12 +30,12 @@ on:
     inputs:
       target:
         description: >-
-          Where to deploy the verified commit. ssh (the default) is the SSH docker run path. kubernetes applies
-          deploy/k8s/overlays/helix to the Helix blue/green Rollout (croccante#51-2). ssh stays selectable until the
-          first Kubernetes deploy is green.
+          helix (the default) deploys the verified commit to the Helix blue/green Rollout, as a push does.
+          cumulus-emergency builds and pushes the image only: the Cumulus cold standby is started by hand
+          from deploy/k8s/overlays/cumulus-emergency (docs/operations.md), and Helix is not touched.
         type: choice
-        options: [ssh, kubernetes]
-        default: ssh
+        options: [helix, cumulus-emergency]
+        default: helix
 
 env:
   REGISTRY: ghcr.io
@@ -125,187 +125,20 @@ jobs:
           build-args: |
             BUILD_VERSION=${{ env.SHIP_SHA }}
 
-  # ── 2. Deploy to server via SSH ────────────────────────────────────────────
-  deploy:
-    name: Deploy
-    needs: build
-    # Deploys a commit that shipped: a manual dispatch, or a push to main that changed a shipped file.
-    # A manual dispatch with target=kubernetes skips this SSH job and runs deploy-kubernetes instead.
-    if: >-
-      needs.build.result == 'success' &&
-      needs.build.outputs.shipped == 'true' &&
-      (github.event_name == 'workflow_dispatch' || github.event_name == 'push') &&
-      (github.event_name != 'workflow_dispatch' || github.event.inputs.target != 'kubernetes')
-    runs-on: ubuntu-latest
-    # Configure this environment in repo settings to gate deploys behind a
-    # manual approval. Deploying interrupts a live broadcast for a few seconds.
-    environment: production
-    # One production swap at a time. Only this job is serialized, so PR smoke
-    # runs can never queue behind or displace a deployment.
-    concurrency:
-      group: croccante-production
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      packages: read
-
-    steps:
-      - name: SSH → pull → swap → verify
-        uses: appleboy/ssh-action@v1.2.0
-        env:
-          # The job's own short-lived token. No long-lived PAT is stored on the
-          # server: this is valid only for the duration of this run, and the
-          # login is dropped again before the step ends.
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GHCR_USER:  ${{ github.repository_owner }}
-          # Pinned by digest: the pulled image is exactly the one the build job pushed.
-          IMAGE_REF:  ${{ env.IMAGE }}@${{ needs.build.outputs.digest }}
-          IMAGE_LATEST: ${{ env.IMAGE }}:latest
-          AWS_REGION: ${{ vars.AWS_REGION }}
-          # Optional: the condell Authorizer (Pompeii's Authorize). Empty means the image default.
-          CONDELL_AUTHORIZER_URL: ${{ vars.CONDELL_AUTHORIZER_URL }}
-        with:
-          host:        ${{ secrets.SERVER_HOST }}
-          username:    ${{ secrets.SERVER_USER }}
-          key:         ${{ secrets.SERVER_SSH_KEY }}
-          envs: GHCR_TOKEN,GHCR_USER,IMAGE_REF,IMAGE_LATEST,AWS_REGION,CONDELL_AUTHORIZER_URL
-          # The deploy host's login shell may be fish, so the script runs under
-          # sh explicitly (the Palazzo pattern). It must contain no single quote.
-          script: |
-            sh -c '
-            set -eu
-
-            # Every step says what it is doing, and every failure names what failed.
-            step() { echo "==> $*"; }
-            fail() { echo "::error::deploy failed at: $*" >&2; exit 1; }
-            # Each required variable is checked by name before any container is touched.
-            require_var() {
-              eval "value=\${$1:-}"
-              [ -n "$value" ] || fail "required variable $1 is not set on the deploy host or in the workflow env"
-            }
-            # Preflight (croccante#50-4): every missing host file is named, not only the first.
-            missing_files=""
-            require_file() {
-              [ -s "$1" ] && return 0
-              echo "::error::required file $1 is missing or empty on the deploy host" >&2
-              missing_files="$missing_files $1"
-            }
-
-            cleanup() { docker logout ghcr.io >/dev/null 2>&1 || true; }
-            trap cleanup EXIT
-
-            step "checking required variables"
-            for name in GHCR_TOKEN GHCR_USER IMAGE_REF IMAGE_LATEST AWS_REGION; do
-              require_var "$name"
-            done
-            step "checking required files"
-            # control-token: the private control API; aws-credentials: keyRef targets
-            # (Secrets Manager); condell-admin-token: the condell:stream:admin PAT the
-            # on-air gate lists every stream with.
-            require_file /opt/croccante/control-token
-            require_file /opt/croccante/aws-credentials
-            require_file /opt/croccante/condell-admin-token
-            [ -z "$missing_files" ] || fail "preflight: missing host files:$missing_files"
-
-            step "logging in to ghcr.io"
-            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin || fail "docker login to ghcr.io"
-
-            # Pull BEFORE stopping anything. The download is the slow part; doing
-            # it first keeps the interruption to the container swap alone.
-            step "pulling $IMAGE_REF"
-            docker pull "$IMAGE_REF" || fail "docker pull $IMAGE_REF"
-            docker tag  "$IMAGE_REF" "$IMAGE_LATEST" || fail "docker tag to $IMAGE_LATEST"
-
-            step "checking the host files and variables"
-            test -s /opt/croccante/control-token || fail "missing or empty /opt/croccante/control-token"
-            test -s /opt/croccante/aws-credentials || fail "missing or empty /opt/croccante/aws-credentials"
-            test -s /opt/croccante/condell-admin-token || fail "missing or empty /opt/croccante/condell-admin-token"
-            test -n "$AWS_REGION" || fail "AWS_REGION is not set"
-
-            step "preparing the host directories and the broadcast-control network"
-            mkdir -p /opt/croccante/fillers /opt/croccante/as-aired /opt/croccante/state || fail "mkdir /opt/croccante/fillers /opt/croccante/as-aired /opt/croccante/state"
-            docker network inspect broadcast-control >/dev/null 2>&1 || docker network create broadcast-control >/dev/null || fail "docker network create broadcast-control"
-
-            # croccante#39 and #50-4: never replace a container that is carrying picture.
-            # The gate inside the running container calls condell StreamControl List
-            # with all_holders (condell:stream:admin) and holds the swap while any
-            # stream is on air. An image without the gate is let through once.
-            step "checking whether any stream is on air"
-            if docker inspect croccante >/dev/null 2>&1; then
-              if docker exec croccante test -f /usr/local/bin/condell_gate.py >/dev/null 2>&1; then
-                GATE=$(docker exec croccante python3 /usr/local/bin/condell_gate.py 2>/dev/null || true)
-              else
-                GATE=no-gate
-              fi
-              case "$GATE" in
-                safe) echo "no stream is on air" ;;
-                no-gate) echo "::warning::running image predates the condell gate; replacing it once" ;;
-                on-air:*) fail "deferred: streams are on air (${GATE#on-air:}); re-run after the broadcast" ;;
-                *) fail "could not read the stream list (${GATE:-no answer}); refusing to replace the container" ;;
-              esac
-            else
-              echo "no croccante container is running"
-            fi
-
-            # ── The only window in which the stream is actually down ─────────
-            step "swapping the container: stopping the running one"
-            START=$(date +%s%3N)
-            docker stop croccante >/dev/null 2>&1 || true
-            docker rm   croccante >/dev/null 2>&1 || true
-            step "swapping the container: starting $IMAGE_REF"
-            docker run -d \
-              --name croccante \
-              --restart unless-stopped \
-              --network broadcast-control \
-              -e AWS_REGION="$AWS_REGION" \
-              -e CONDELL_AUTHORIZER_URL="${CONDELL_AUTHORIZER_URL:-}" \
-              -e CROCCANTE_ENVIRONMENT=production \
-              -e DESTINATION_SECRET_PROVIDER=aws \
-              -e AWS_SHARED_CREDENTIALS_FILE=/run/secrets/aws-credentials \
-              --mount type=bind,src=/opt/croccante/control-token,dst=/run/secrets/croccante-control-token,readonly \
-              --mount type=bind,src=/opt/croccante/aws-credentials,dst=/run/secrets/aws-credentials,readonly \
-              --mount type=bind,src=/opt/croccante/condell-admin-token,dst=/run/secrets/condell-admin-token,readonly \
-              --mount type=bind,src=/opt/croccante/fillers,dst=/var/lib/croccante/fillers \
-              --mount type=bind,src=/opt/croccante/as-aired,dst=/var/lib/croccante/as-aired \
-              --mount type=bind,src=/opt/croccante/state,dst=/var/lib/croccante/state \
-              -p 127.0.0.1:1935:1935 \
-              "$IMAGE_REF" >/dev/null || fail "docker run croccante from $IMAGE_REF"
-            END=$(date +%s%3N)
-            echo "::notice::Stream interruption window: $((END - START)) ms"
-
-            # Fail the deploy if the new container is not actually healthy.
-            step "waiting for the container health check"
-            for i in $(seq 1 30); do
-              status=$(docker inspect -f "{{.State.Health.Status}}" croccante 2>/dev/null || echo starting)
-              [ "$status" = "healthy" ] && { echo "healthy after ${i}s"; break; }
-              if [ "$status" = "unhealthy" ]; then
-                echo "container reported unhealthy:"
-                docker logs --tail 50 croccante
-                fail "container health check reported unhealthy"
-              fi
-              sleep 1
-            done
-            [ "$(docker inspect -f "{{.State.Health.Status}}" croccante)" = "healthy" ] || {
-              echo "container never became healthy:"; docker logs --tail 50 croccante; fail "container never became healthy within 30s"; }
-
-            step "pruning unused images"
-            docker image prune -f >/dev/null
-            step "deploy finished: croccante is healthy on $IMAGE_REF"
-            '
-
-  # ── 3. Deploy to Helix: blue/green Argo Rollout (croccante#51-2) ───────────
-  # Manual only: workflow_dispatch with target=kubernetes. The Rollout's pods exit at start until the class 3
-  # owner ruling provides the control token (entrypoint.sh:16-20), so this target is not green yet.
+  # ── 2. Deploy to Helix: blue/green Argo Rollout (croccante#51-2, croccante#52-3) ──
+  # The only deploy path: a push to main that changed a shipped file, or a manual dispatch with target=helix.
+  # The SSH container-swap path and its host-file preflight are retired (croccante#52-3).
   # The Helix API is LAN-only, so the job runs on the self-hosted helix-deploy pool, not ubuntu-latest.
-  # Promotion is manual (autoPromotionEnabled: false): this job never promotes.
+  # Promotion is manual (autoPromotionEnabled: false): this job never promotes, so a deploy never
+  # replaces the colour that is on air. A first deploy has no active colour and goes active at once.
   deploy-kubernetes:
     name: Deploy to Helix (Kubernetes)
     needs: build
     if: >-
       needs.build.result == 'success' &&
       needs.build.outputs.shipped == 'true' &&
-      github.event_name == 'workflow_dispatch' &&
-      github.event.inputs.target == 'kubernetes'
+      (github.event_name == 'workflow_dispatch' || github.event_name == 'push') &&
+      (github.event_name != 'workflow_dispatch' || github.event.inputs.target != 'cumulus-emergency')
     runs-on: helix-deploy
     timeout-minutes: 30
     environment: production

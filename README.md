@@ -159,8 +159,9 @@ and arms auto-merge. See [docs/automatic-ci-upgrades.md](docs/automatic-ci-upgra
 Merging and deploying are separate. `deploy.yml` runs on `main` pushes only when
 a file that ships in the image changes (see `deployment.paths` in
 `.github/clouseau.json`); Clouseau merges use a token that does not start push
-workflows, so it dispatches the deployment explicitly in that case. Deploying
-replaces the live relay and interrupts a broadcast for a few seconds.
+workflows, so it dispatches the deployment explicitly in that case. A deploy
+updates the Helix blue/green Rollout (croccante#52-3): the new colour waits as the
+preview, and promoting it to air is a manual `kubectl argo rollouts promote`.
 
 ## File map
 

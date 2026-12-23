@@ -1,138 +1,56 @@
 # croccante — operations
 
-## First-time server setup
+## Production deploy
 
-Fedora 42 with Docker. The existing nginx edge proxy handles external TLS;
-croccante only needs 1935, bound to loopback.
+Production is the blue/green Argo Rollout on Helix Kubernetes, described in
+[Kubernetes Rollout](#kubernetes-rollout-croccante51-2). The SSH `docker run`
+path and its `/opt/croccante` host files are retired (croccante#52-3): no
+workflow job reads a host file or opens an SSH session.
 
-```bash
-# 1. Deployment directory
-sudo mkdir -p /opt/croccante
-sudo chown $USER /opt/croccante
-mkdir -p /opt/croccante/fillers /opt/croccante/as-aired
-
-# 2. Independent machine credential used only by Alana. Transfer it through
-# the approved secret channel; do not paste it into shell history.
-install -m 600 /secure/input/croccante-control-token /opt/croccante/control-token
-
-# 3. If this host has no workload role, install the dedicated Croccante AWS
-# credential. Its IAM principal must have only the policy described below.
-install -m 600 /secure/input/croccante-aws-credentials /opt/croccante/aws-credentials
-
-# 4. A personal access token narrowed to condell:stream:admin, minted in Pompeii
-# for the deploy gate (croccante#50-4). It lists every stream; it cannot apply,
-# stop or publish.
-install -m 600 /secure/input/croccante-condell-admin-token /opt/croccante/condell-admin-token
-```
-
-No manual `docker login` is needed on the server. The deploy workflow logs in
-with its own short-lived token and logs out again when the step ends.
-
-### GitHub secrets
-
-| Secret                   | Description                                 |
-|--------------------------|---------------------------------------------|
-| `SERVER_HOST`            | Server IP or hostname                       |
-| `SERVER_USER`            | SSH user                                    |
-| `SERVER_SSH_KEY`         | Private SSH key (no passphrase)             |
-
-The deploy job reads one required repository **variable**, `AWS_REGION`, and
-one optional variable, `CONDELL_AUTHORIZER_URL` (the condell Authorizer, Pompeii's
-`Authorize`; empty means the image default). No program identifier is involved:
-Croccante keeps no list of programs (croccante#50).
-
-Before it touches anything, the deploy's preflight checks the host files and
-prints the name of **every** missing one, not only the first:
-
-| Host file | Used for |
-|---|---|
-| `/opt/croccante/control-token` | the private control API (the `/v1/programs` adapter) |
-| `/opt/croccante/aws-credentials` | `keyRef` targets and legacy destinations (Secrets Manager) |
-| `/opt/croccante/condell-admin-token` | the on-air gate: a PAT with `condell:stream:admin` |
-
-All three secrets, `AWS_REGION` and the three host files must exist before the
-first deploy.
-A run that reports `missing server host` stopped before any host operation:
-the configuration is absent, nothing on the server changed.
-
-There is deliberately **no `GHCR_PAT`**. The deploy authenticates to GHCR using
-the workflow run's own `GITHUB_TOKEN`, so no long-lived registry credential is
-ever written to the server.
-
-### Production environment gate
-
-The deploy job declares `environment: production`. Configure that environment in
-the repository settings with a required reviewer if you want deploys to pause
-for approval. Deploying interrupts a live broadcast for the duration of the
-container swap.
-
-## Deploying
-
-Push to `main`, or run the workflow manually. The pipeline is:
+Push to `main`, or dispatch the workflow. The pipeline is:
 
 ```
-smoke test → build → push to GHCR → SSH → pull → swap → verify healthy
+build → push to GHCR → kustomize edit set image (digest) → kubectl apply -k → rollout status
 ```
 
-The image is pulled **before** the running container is stopped, so the download
-does not count against the interruption. The only downtime is the
-stop/rm/run swap, which the workflow measures and reports as a GitHub notice:
+`deploy.yml` runs on a `main` push only when a file that ships in the image
+changes (`deployment.paths` in `.github/clouseau.json`). A push or a dispatch
+with `target=helix` (the default) runs `deploy-kubernetes`. A dispatch with
+`target=cumulus-emergency` builds and pushes the image only, for the manual
+Cumulus standby; it never touches Helix.
 
-```
-Stream interruption window: NNN ms
-```
+### GitHub configuration
 
-The deploy fails if the new container does not reach `healthy`.
+| Setting | Where | Used for |
+|---------|-------|----------|
+| `KUBECONFIG` | `production` environment secret | The Helix API, LAN-only. |
+| `helix-deploy` | self-hosted runner pool | Runs `deploy-kubernetes` (the Helix API is not reachable from `ubuntu-latest`). |
+| `GITHUB_TOKEN` | the run's own token | Pushes the image to GHCR. There is deliberately **no `GHCR_PAT`**. |
 
-> **Open item:** the interruption window has not yet been measured against the
-> real server, because croccante has never been deployed. Record the figure from
-> the first real deploy here.
+The `production` environment can hold a required reviewer if deploys should
+pause for approval. A deploy never replaces the colour on air: promotion is
+manual (see Promote).
 
 ### Release evidence and rollback
 
 A source merge, a green CI run, a deploy run and an accepted live relay are
-four separate facts. Record each separately for every release.
-
-Evidence to retain per release (never copy stream URLs, keys, tokens or
-credentials into it):
+four separate facts. Record each separately for every release. Never copy
+stream URLs, keys, tokens or credentials into the record.
 
 1. Deployed `main` SHA, and the `Build & push` job result for that exact SHA.
-2. Immutable image digest. `RepoDigests` exists on image objects, not on the
-   container, so inspect the image the container runs:
-   `docker inspect -f '{{.Image}}' croccante` prints the running image ID, and
-   `docker image inspect --format '{{.Id}} {{index .RepoDigests 0}}' ghcr.io/<owner>/croccante:<SHA>`
-   prints the same ID with the registry digest. Confirm the two IDs match.
-3. The `Stream interruption window` notice from the run.
-4. `docker inspect -f '{{.State.Health.Status}}' croccante` is `healthy`, again
-   after `docker restart croccante`.
-5. Redaction: `docker logs croccante` and `docker inspect --format
-   '{{json .Config.Cmd}} {{json .Config.Env}}' croccante` contain no stream key
-   or full destination URL. Env values for `AWS_SHARED_CREDENTIALS_FILE` and
-   other file paths are expected; credential contents are not.
-6. Media continuity, which only a real authorized publisher and destination can
+2. Image digest the Rollout runs:
+   `kubectl argo rollouts get rollout croccante -n croccante` lists it per
+   ReplicaSet.
+3. The Rollout is `Healthy` after promotion, and condell `Capabilities` on
+   `http://192.168.0.99:31951` lists `DISTRIBUTE`.
+4. Redaction: `kubectl logs -n croccante <pod>` contains no stream key or full
+   destination URL.
+5. Media continuity, which only a real authorized publisher and destination can
    prove: nginx `/stat` incoming bytes and each destination's
-   `croccante_relay_slot_state` and outbound progress advancing through the
-   publisher callback. The smoke harness proves the mechanics, not this.
+   `croccante_relay_slot_state` and outbound progress advancing.
 
-Before a deploy, note the previous image so it can be restored:
-`docker inspect --format '{{.Config.Image}}' croccante` (tags are commit SHAs).
-
-Rollback restores that previous SHA without rebuilding anything. Every image
-tag is immutable per commit, so on the host:
-
-```bash
-docker pull ghcr.io/<owner>/croccante:<previous-sha>
-docker stop croccante && docker rm croccante
-# re-run the exact `docker run` from .github/workflows/deploy.yml with the
-# previous image reference, then wait for the container to report healthy
-```
-
-Expect an interruption comparable to a normal deploy (the stop/rm/run swap);
-measure and record it. Rolling back is an operator action on the host and is
-not automated by the workflow.
-
-Source evidence cannot stand in for the host evidence above: items 2 to 6 need
-a deploy to have actually run against the production host.
+Rollback is `kubectl argo rollouts undo croccante -n croccante` (see Undo). Every
+image tag is immutable per commit, so no rebuild is needed.
 
 ## Kubernetes Rollout (croccante#51-2)
 
@@ -140,41 +58,64 @@ The Helix production relay is a blue/green Argo Rollout in namespace `croccante`
 Manifests live under `deploy/k8s/`: `base` holds the resources, and the overlays
 `helix` (production) and `cumulus-emergency` (cold standby) reuse them.
 
-**Status: manual-only.** The relay refuses to start without a control token
-(`entrypoint.sh:16-20`). The control-token and handover-token mounts, the
-pre- and post-promotion analysis Jobs and their export orchestration are not in
-these manifests. They wait for the class 3 owner ruling. Until that ruling is
-implemented, pods exit at start and the Kubernetes target is not green. Keep the
-SSH deploy as the default until the first Kubernetes deploy is green.
+**Status: the production deploy path (croccante#52).** Pushes deploy here. The
+pods start once the owner has stored the control token and the handover token
+(owner steps below); until then the token Secrets do not exist and the pods wait
+in `ContainerCreating`. Pre- and post-promotion analysis Jobs are not in these
+manifests, so promotion is manual.
+
+### Pinned chain contract (v1)
+
+Shared by croccante, copacabana, alana and condell (croccante#52):
+
+| Role | Endpoint | Media in | Media out |
+|------|----------|----------|-----------|
+| DISTRIBUTE (Croccante) | condell `http://192.168.0.99:31951` (NodePort) | RTMP `192.168.0.99:31935` (NodePort), from Alana in namespace `alana` | RTMP to Copacabana `192.168.0.99:1935` |
+
+condell is plaintext gRPC on the LAN; every call carries a Pompeii PAT checked by
+the Authorizer (`CONDELL_AUTHORIZER_URL`, pinned to the image default
+`api.pompeii.gaulatti.com:443`). TLS is out of scope for v1. Both NodePorts are
+inside 30000–32767 and below the ephemeral range.
 
 ### Layout
 
 | Object | Purpose |
 |--------|---------|
-| `Rollout/croccante` | blueGreen: `activeService` `croccante-ingest`, `previewService` `croccante-preview`, `autoPromotionEnabled: false`, `scaleDownDelaySeconds: 120`. One pod per colour. |
-| `Service/croccante-ingest` | NodePort `31935` to `1935`. The active colour. Host nginx `stream.d` maps public 1935 to it (owner step). |
+| `Rollout/croccante` | blueGreen: `activeService` `croccante-ingest`, `previewService` `croccante-preview`, `autoPromotionEnabled: false`, `scaleDownDelaySeconds: 120`. One pod per colour. `CONDELL_GRPC_BIND=0.0.0.0:50051`. |
+| `Service/croccante-ingest` | The active colour. NodePort `31935` to `1935` (RTMP) and NodePort `31951` to `50051` (condell). `externalTrafficPolicy: Local`, so the NetworkPolicy sees the client address. |
 | `Service/croccante-preview` | ClusterIP `1935` and `8081`. The preview colour. |
-| `NetworkPolicy/croccante-relay` | Ingress `1935` from `192.168.0.0/16` only; no ingress to `8081`; any egress. |
-| `ExternalSecret/croccante-aws` | From the `aws-sm` ClusterSecretStore, `k8s/croccante/aws-credentials`, into Secret `croccante-aws-credentials`. |
+| `NetworkPolicy/croccante-relay` | Ingress: `1935` from namespace `alana` and from `192.168.0.0/16`; `50051` (condell) from `192.168.0.0/16`; no ingress to `8081`. Egress: TCP `1935` to `192.168.0.99/32` (Copacabana), DNS to `kube-system`, TCP `443` (AWS Secrets Manager and the Authorizer). |
+| `ExternalSecret/croccante-aws` | `k8s/croccante/aws-credentials` into Secret `croccante-aws-credentials`, mounted at `/run/secrets/aws`. |
+| `ExternalSecret/croccante-control-token` | `k8s/croccante/control-token` into Secret `croccante-control-token`, mounted read-only at `/run/secrets/croccante-control-token` (the path `entrypoint.sh` reads). |
+| `ExternalSecret/croccante-handover-token` | `k8s/croccante/handover-token` into Secret `croccante-handover-token`, mounted read-only at `/run/secrets/croccante-handover-token`, named by `HANDOVER_TOKEN_FILE`. |
 | `PersistentVolumeClaim/croccante-fillers` | local-path, 5Gi, mounted read-only into both colours. |
 | Ephemeral claims | `state` (1Gi) and `as-aired` (10Gi) per pod. They are removed with the pod. |
 
+Every ExternalSecret reads the `aws-sm` ClusterSecretStore with
+`data[].remoteRef.key` (plain strings, not JSON). No secret value is in git. The
+token files are `subPath` mounts, so a rotated value reaches the pod only after a
+restart: rotate in Secrets Manager, wait for the ExternalSecret refresh (1h, or
+annotate it to force a sync), then restart the pods.
+
+The egress policy admits plain RTMP only to Copacabana. Any other destination
+must use RTMPS on 443, or the policy has to be widened.
+
 Quota: two colours up use 1 CPU and 2Gi of requests, and 5 PVCs. That is within
 `requests.cpu 4`, `requests.memory 8Gi` and 10 PVCs. Each container limit is
-2 CPU and 2Gi. `test/test_k8s_rollout_contract.py` checks these numbers.
+2 CPU and 2Gi. `test/test_k8s_rollout_contract.py` checks these numbers and the
+chain contract above.
 
 Once a colour is scaled down, its `state` and `as-aired` are gone with its pod.
-Session state moves between colours only through the handover export, which is
-blocked on the class 3 ruling. Copy as-aired off the pod before retiring it if
-it must persist. That copy-off is an owner decision.
+Copy as-aired off the pod before retiring it if it must persist. That copy-off is
+an owner decision.
 
 ### Before the first deploy (owner steps)
 
-1. Store the AWS credentials file as the plain string at
-   `k8s/croccante/aws-credentials` in Secrets Manager. The `aws-sm` store reads
-   `k8s/*`. Confirm the store is Ready.
-2. Confirm the renderer address range. The NetworkPolicy assumes `192.168.0.0/16`.
-3. Map public 1935 to NodePort `31935` in host nginx `stream.d`.
+1. Store the plain-string secrets in Secrets Manager (the `aws-sm` store reads
+   `k8s/*`; confirm it is Ready): `k8s/croccante/aws-credentials`, and the two
+   tokens `k8s/croccante/control-token` and `k8s/croccante/handover-token` (hex,
+   32 bytes each, prepared by `croccante-tokens.sh`).
+2. Map public 1935 to NodePort `31935` in host nginx `stream.d`.
 
 ### Deploy
 
@@ -182,12 +123,10 @@ The `deploy-kubernetes` job in `.github/workflows/deploy.yml` runs on the `helix
 runner (the Helix API is LAN-only). It pins the image by digest with `kustomize
 edit set image`, applies `deploy/k8s/overlays/helix` with the `production`
 KUBECONFIG, and then waits for `kubectl argo rollouts status croccante -n
-croccante`. It runs only when a manual `workflow_dispatch` sets input
-`target=kubernetes`. The default `target=ssh` keeps the SSH path, and push
-deploys always take it. The SSH path stays selectable until the
-first Kubernetes deploy is green. The Kubernetes target is not green until the
-class 3 ruling is implemented, because the pods exit at start without the control
-token. Promotion is never automatic: run `kubectl argo rollouts promote` yourself.
+croccante`. It runs on every `main` push that changes a shipped file and on a
+dispatch with `target=helix`. Promotion is never automatic: run `kubectl argo
+rollouts promote` yourself. A first deploy has no active colour, so it goes
+active at once.
 
 Check the state at any time:
 
@@ -205,9 +144,9 @@ image. Promotion is manual: `autoPromotionEnabled` is false. Promotion switches
 kubectl argo rollouts promote croccante -n croccante
 ```
 
-Until the class 3 handover is implemented, promotion moves the publisher and
-carries no session state. Check that the new colour shows the programs you
-expect before you promote.
+No pre-promotion handover analysis runs yet, so promotion moves the publisher and
+carries no session state. Check that the new colour shows the streams you expect
+before you promote; condell clients re-apply their orders to the new colour.
 
 ### Abort
 
@@ -236,8 +175,9 @@ is never a second live copy, so never run it while Helix is serving.
 
 1. The owner decides that Helix cannot be restored, and records the decision.
 2. Start the standby on Cumulus with `deploy/k8s/overlays/cumulus-emergency`
-   at the last healthy image digest. That is a manual step.
-3. Confirm the pods are Ready. They also need the class 3 ruling in place.
+   at the last healthy image digest (a dispatch with `target=cumulus-emergency`
+   builds an image without touching Helix). That is a manual step.
+3. Confirm the pods are Ready. Cumulus needs the same three Secrets Manager values.
 4. Switch DNS to Cumulus. This is a manual step.
 5. When Helix is restored: switch DNS back, then stop the Cumulus standby.
 
@@ -338,12 +278,9 @@ started before the front points at it.
 
 ### Not yet switched
 
-`.github/workflows/deploy.yml` still runs the single-container swap
-(`croccante` on `127.0.0.1:1935`). Switching it to `deploy/bluegreen.sh` (deploy
-only after green CI, drop the on-air wait) is a workflow change that this
-runbook does not perform. Until then the sections above describe the procedure
-the switched workflow will run, and a host migration (stop the single `croccante`
-container, start the front, and deploy the first colour) is a manual step.
+No workflow runs `deploy/bluegreen.sh`. Production moved to the Kubernetes
+Rollout (croccante#52-3), which replaces this host procedure; the script and the
+sections above remain only as the Docker host procedure.
 
 ## Destination secrets and IAM
 
@@ -396,7 +333,7 @@ Alana supplies the mounted bearer token and the exact configured program ID.
 | Method and path | Purpose |
 |-----------------|---------|
 | `GET /v1/programs/{programId}/session` | Authoritative requested/actual state, session timestamps, publisher presence, mode, destination health, and last command result. |
-| `GET /v1/programs/{programId}/on-air` | Read-only on-air state of one adapter program (croccante#39): `onAir`, `safeToReplace`, `mode`. The deploy no longer reads it: its gate is `condell_gate.py`, which calls condell `List` with `all_holders` and defers while any stream is `live`, `standby` or `failed` (croccante#50-4). |
+| `GET /v1/programs/{programId}/on-air` | Read-only on-air state of one adapter program (croccante#39): `onAir`, `safeToReplace`, `mode`. No deploy reads it. The retired SSH deploy gated on `condell_gate.py` (condell `List` with `all_holders`, croccante#50-4); the Kubernetes deploy never replaces the colour on air, because promotion is manual (croccante#52-3). |
 | `POST /v1/programs/{programId}/session/start` | Open or idempotently retain the session. |
 | `POST /v1/programs/{programId}/session/stop` | End all public destination sessions and return to idle. |
 | `PUT /v1/programs/{programId}/destinations/{version}` | While stopped, idempotently resolve and validate an exact destination selection without retaining the resolved URLs. |
@@ -542,7 +479,8 @@ Outcomes are counted in `croccante_handover_total` (see Prometheus metrics).
 
 Croccante serves `condell.v1.StreamControl` (`Capabilities`, `Apply`, `Get`,
 `List`, `Stop`) over gRPC on `CONDELL_GRPC_BIND` (default `127.0.0.1:50051`, not
-published by the image), as pinned in gaulatti/condell#1. Every call carries
+published by the image; the Kubernetes Rollout sets `0.0.0.0:50051` and publishes
+it on NodePort `31951`), as pinned in gaulatti/condell#1. Every call carries
 `authorization: Bearer <PAT>` and is authorized through the Authorizer at
 `CONDELL_AUTHORIZER_URL` with one `condell:stream:*` permission; decisions are
 cached for at most 30 seconds, and an unreachable Authorizer refuses new actions
@@ -652,6 +590,11 @@ default to `development`. Runtime counters reset with the container, as normal
 Prometheus counters do after process restarts.
 
 ## Diagnosing
+
+On Helix, run the same commands inside the active pod:
+`kubectl exec -n croccante <pod> -- /usr/local/bin/healthcheck.sh`, and
+`kubectl logs -f -n croccante <pod>` in place of `docker logs`. The Docker forms
+below apply to a local container.
 
 ```bash
 docker logs -f croccante          # supervisor + publish-callback activity

@@ -7,17 +7,59 @@ import {allowed} from './workflow-expressions.mjs';
 // Parses the real deploy.yml and evaluates its gates with GitHub's expression engine (croccante#48-2).
 const deploy = parse(readFileSync(new URL('../workflows/deploy.yml', import.meta.url), 'utf8'));
 
-// The push or dispatch context.
-function context({event = 'push', shipped = 'true', build = 'success'} = {}) {
-  return {github: {event_name: event, event: {}}, needs: {build: {result: build, outputs: {shipped, digest: `sha256:${'b'.repeat(64)}`}}}};
+// The push or dispatch context. A dispatch may carry the target input.
+function context({event = 'push', shipped = 'true', build = 'success', target} = {}) {
+  const inputs = target === undefined ? undefined : {target};
+  return {github: {event_name: event, event: {inputs}}, needs: {build: {result: build, outputs: {shipped, digest: `sha256:${'b'.repeat(64)}`}}}};
 }
 
-const gates = {build: deploy.jobs.build.if, deploy: deploy.jobs.deploy.if};
+// croccante#52-3: deploy-kubernetes is the only deploy job.
+const gates = {build: deploy.jobs.build.if, deploy: deploy.jobs['deploy-kubernetes'].if};
 const evaluate = (job, options) => allowed(gates[job], context(options), {success: true});
 
-test('a push to main builds and deploys the shipped commit without waiting for CI', () => {
+test('a push to main builds and deploys the shipped commit to Kubernetes without waiting for CI', () => {
   assert.equal(evaluate('build', {}), true);
   assert.equal(evaluate('deploy', {}), true);
+});
+
+test('the SSH deploy job is gone; deploy-kubernetes is the only deploy job (croccante#52-3)', () => {
+  assert.deepEqual(Object.keys(deploy.jobs).sort(), ['build', 'deploy-kubernetes']);
+  assert.equal(deploy.jobs.deploy, undefined);
+  assert.equal(deploy.jobs['deploy-kubernetes']['runs-on'], 'helix-deploy');
+  assert.equal(deploy.jobs['deploy-kubernetes'].needs, 'build');
+});
+
+test('no job reads /opt/croccante or uses SSH (croccante#52-3)', () => {
+  const text = readFileSync(new URL('../workflows/deploy.yml', import.meta.url), 'utf8');
+  for (const [name, job] of Object.entries(deploy.jobs)) {
+    const body = JSON.stringify(job);
+    assert.doesNotMatch(body, /\/opt\/croccante/, name);
+    assert.doesNotMatch(body, /ssh-action|SERVER_HOST|SERVER_SSH_KEY/, name);
+  }
+  assert.doesNotMatch(text, /appleboy\/ssh-action/);
+});
+
+test('the target input is kept only to choose cumulus-emergency', () => {
+  const target = deploy.on.workflow_dispatch.inputs.target;
+  assert.equal(target.type, 'choice');
+  assert.deepEqual(target.options, ['helix', 'cumulus-emergency']);
+  assert.equal(target.default, 'helix');
+  assert.equal(allowed(gates.deploy, context({event: 'workflow_dispatch', target: 'helix'})), true);
+  assert.equal(allowed(gates.build, context({event: 'workflow_dispatch', target: 'cumulus-emergency'})), true);
+  assert.equal(allowed(gates.deploy, context({event: 'workflow_dispatch', target: 'cumulus-emergency'})), false);
+});
+
+test('deploy-kubernetes pins the digest, applies the helix overlay and waits for the Rollout', () => {
+  const steps = deploy.jobs['deploy-kubernetes'].steps;
+  const runs = steps.map(step => step.run || '').join('\n');
+  const pin = steps.find(step => (step.run || '').includes('kustomize edit set image'));
+  assert.equal(pin['working-directory'], 'deploy/k8s/overlays/helix');
+  assert.equal(pin.env.DIGEST, '${{ needs.build.outputs.digest }}');
+  assert.match(pin.run, /kustomize edit set image "ghcr\.io\/gaulatti\/croccante=\$\{IMAGE\}@\$\{DIGEST\}"/);
+  assert.match(runs, /kubectl apply -k deploy\/k8s\/overlays\/helix/);
+  assert.match(runs, /kubectl argo rollouts status croccante -n croccante/);
+  assert.doesNotMatch(runs, /kubectl argo rollouts promote/);
+  assert.ok(runs.indexOf('kustomize edit set image') < runs.indexOf('kubectl apply -k'), 'the digest is pinned before the apply');
 });
 
 test('any other event never builds or deploys', () => {
@@ -56,13 +98,7 @@ test('the ship filter lists exactly the shipped paths of push.paths', () => {
   assert.equal(deploy.jobs.build.steps[0].with.ref, '${{ env.SHIP_SHA }}');
 });
 
-test('the image is pinned by digest from the build job, and the state directory is mounted', () => {
+test('the build job exports the digest the deploy pins', () => {
   assert.equal(deploy.jobs.build.outputs.digest, '${{ steps.build.outputs.digest }}');
   assert.equal(deploy.jobs.build.steps.find(step => step.id === 'build').uses, 'docker/build-push-action@v6');
-  const script = deploy.jobs.deploy.steps[0].with.script;
-  const env = deploy.jobs.deploy.steps[0].env;
-  assert.equal(env.IMAGE_REF, '${{ env.IMAGE }}@${{ needs.build.outputs.digest }}');
-  assert.match(script, /mkdir -p \/opt\/croccante\/fillers \/opt\/croccante\/as-aired \/opt\/croccante\/state/);
-  assert.match(script, /--mount type=bind,src=\/opt\/croccante\/state,dst=\/var\/lib\/croccante\/state/);
-  assert.equal(deploy.jobs.deploy.needs, 'build');
 });

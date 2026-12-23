@@ -1,7 +1,15 @@
-# The namespace is default-deny (platform fact); this policy opens what the relay needs.
-# Ingress: RTMP 1935 from the LAN renderers only. No ingress to 8081 (the control API).
-# Egress: any, for destinations and AWS Secrets Manager (DNS is also allowed by allow-dns).
-# The renderer range 192.168.0.0/16 is an assumption, to be confirmed by the owner before apply.
+# The namespace is default-deny (platform fact); this policy opens what the chain needs
+# (pinned chain contract v1, croccante#52-2). Ports are the pod's ports: NodePort 31935
+# lands on 1935 and NodePort 31951 on 50051.
+#
+# Ingress:
+#   1935   RTMP from Alana in-cluster (namespace alana) and from the LAN renderers.
+#   50051  condell StreamControl from the LAN (Alcantara's host reaches NodePort 31951).
+#   8081 (the control API) stays closed.
+# Egress:
+#   1935 to Copacabana (192.168.0.99/32), DNS to kube-system, and 443 for AWS Secrets Manager
+#   and the condell Authorizer (api.pompeii.gaulatti.com:443). AWS publishes no fixed address,
+#   so 443 is open to any address.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -15,10 +23,39 @@ spec:
     - Egress
   ingress:
     - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: alana
         - ipBlock:
             cidr: 192.168.0.0/16
       ports:
         - protocol: TCP
           port: 1935
+    - from:
+        - ipBlock:
+            cidr: 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 50051
   egress:
-    - {}
+    - to:
+        - ipBlock:
+            cidr: 192.168.0.99/32
+      ports:
+        - protocol: TCP
+          port: 1935
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - protocol: TCP
+          port: 443

@@ -1,12 +1,16 @@
-# Argo Rollouts blue/green Rollout for the Croccante relay (croccante#51-2).
+# Argo Rollouts blue/green Rollout for the Croccante relay (croccante#51-2, croccante#52-1).
 #
-# Two colours: the active ReplicaSet is behind croccante-ingest (NodePort 31935),
-# the preview ReplicaSet is behind croccante-preview (internal). autoPromotionEnabled
-# is false: no pre- or post-promotion analysis exists yet, so promotion is manual
-# (kubectl argo rollouts promote). The control-token and handover-token mounts, the
-# analysis Jobs and any 8081 ingress are NOT here: they wait for the class 3 owner
-# ruling. entrypoint.sh refuses to start without the control token, so until that
-# ruling the pods exit at start; the Kubernetes deploy is manual-only.
+# Two colours: the active ReplicaSet is behind croccante-ingest (NodePorts 31935 RTMP and
+# 31951 condell), the preview ReplicaSet is behind croccante-preview (internal).
+# autoPromotionEnabled is false: no pre- or post-promotion analysis exists yet, so promotion
+# is manual (kubectl argo rollouts promote).
+#
+# The control token and the handover token come from ExternalSecrets (externalsecret.yaml).
+# Each is mounted read-only as a single file at the path the relay reads:
+# /run/secrets/croccante-control-token (entrypoint.sh and control-server.py default) and
+# /run/secrets/croccante-handover-token (named by HANDOVER_TOKEN_FILE). Until the owner stores
+# both values in Secrets Manager, the Secrets do not exist and the pods wait in ContainerCreating.
+# A subPath mount does not follow a rotated value: restart the pods after a rotation.
 #
 # Per-pod state and as-aired use ephemeral claims: a blueGreen Rollout has no
 # volumeClaimTemplates, and a retired colour's claims are removed with its pod.
@@ -43,15 +47,28 @@ spec:
               containerPort: 1935
             - name: control
               containerPort: 8081
+            - name: condell
+              containerPort: 50051
           env:
             - name: AWS_REGION
               value: us-east-1
             - name: AWS_SHARED_CREDENTIALS_FILE
               value: /run/secrets/aws/credentials
+            # condell StreamControl listens on every pod address (the image default is loopback);
+            # croccante-ingest publishes it on NodePort 31951.
+            - name: CONDELL_GRPC_BIND
+              value: "0.0.0.0:50051"
+            # The condell Authorizer (Pompeii's Authorize). The SSH deploy passed the repository
+            # variable CONDELL_AUTHORIZER_URL, which is unset, so the relay used the image default
+            # (condell_runtime.DEFAULT_AUTHORIZER). The same value is pinned here.
+            - name: CONDELL_AUTHORIZER_URL
+              value: "api.pompeii.gaulatti.com:443"
             - name: CROCCANTE_ENVIRONMENT
               value: production
             - name: DESTINATION_SECRET_PROVIDER
               value: aws
+            - name: HANDOVER_TOKEN_FILE
+              value: /run/secrets/croccante-handover-token
           resources:
             requests:
               cpu: 500m
@@ -69,6 +86,14 @@ spec:
               readOnly: true
             - name: aws-credentials
               mountPath: /run/secrets/aws
+              readOnly: true
+            - name: control-token
+              mountPath: /run/secrets/croccante-control-token
+              subPath: token
+              readOnly: true
+            - name: handover-token
+              mountPath: /run/secrets/croccante-handover-token
+              subPath: token
               readOnly: true
       volumes:
         - name: state
@@ -96,3 +121,13 @@ spec:
         - name: aws-credentials
           secret:
             secretName: croccante-aws-credentials
+        - name: control-token
+          secret:
+            secretName: croccante-control-token
+            # 256 is octal 0400: readable by the container user (root) only.
+            defaultMode: 256
+        - name: handover-token
+          secret:
+            secretName: croccante-handover-token
+            # 256 is octal 0400: readable by the container user (root) only.
+            defaultMode: 256

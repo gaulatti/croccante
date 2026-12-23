@@ -1,5 +1,12 @@
-# Active Service: renderers reach the relay on the node's 31935 (host nginx stream.d maps
-# public 1935 to it, an owner step). Argo Rollouts points its selector at the active colour.
+# Active Service: Argo Rollouts points its selector at the active colour only, so both
+# chain endpoints follow a promotion together (pinned chain contract v1, croccante#52-1):
+#   rtmp     NodePort 31935: renderers publish here (host nginx stream.d maps public 1935 to it).
+#   condell  NodePort 31951: Alcantara's distribute orders, condell StreamControl gRPC (plaintext
+#            on the LAN; every call carries a Pompeii PAT checked by the Authorizer).
+# condell lives on this Service, not a separate one, because a blueGreen Rollout manages exactly
+# one active Service: a second Service selecting app: croccante would also reach the preview colour.
+# externalTrafficPolicy Local keeps the client source address (no SNAT to the node), so the
+# NetworkPolicy ipBlock rules see the real LAN address. Helix is a single node.
 apiVersion: v1
 kind: Service
 metadata:
@@ -8,6 +15,7 @@ metadata:
     app: croccante
 spec:
   type: NodePort
+  externalTrafficPolicy: Local
   selector:
     app: croccante
   ports:
@@ -16,6 +24,11 @@ spec:
       port: 1935
       targetPort: 1935
       nodePort: 31935
+    - name: condell
+      protocol: TCP
+      port: 50051
+      targetPort: 50051
+      nodePort: 31951
 ---
 # Preview Service: internal. Argo Rollouts points its selector at the preview colour.
 # Port 8081 (control API) is exposed to the cluster only; NetworkPolicy admits no ingress to it.
