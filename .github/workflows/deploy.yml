@@ -10,6 +10,7 @@ on:
     # these paths.
     paths:
       - 'Dockerfile'
+      - '*.py'  # every root module ships in the image (condell_runtime, pompeii_client, ...); test/ does not match
       - 'nginx.conf'
       - 'entrypoint.sh'
       - 'healthcheck.sh'
@@ -17,15 +18,7 @@ on:
       - 'relay-dest.sh'
       - 'relay-start.sh'
       - 'relay-stop.sh'
-      - 'control-server.py'
-      - 'as_aired_capture.py'
-      - 'capture_runtime.py'
-      - 'recording_manifest.py'
-      - 'destination_runtime.py'
-      - 'destination_store.py'
       - 'destination_url_shim.c'
-      - 'filler_store.py'
-      - 'relay_metrics.py'
   workflow_dispatch:
     inputs:
       target:
