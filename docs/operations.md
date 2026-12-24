@@ -24,7 +24,8 @@ Cumulus standby; it never touches Helix.
 | Setting | Where | Used for |
 |---------|-------|----------|
 | `KUBECONFIG` | `production` environment secret | The Helix API, LAN-only. |
-| `helix-deploy` | self-hosted runner pool | Runs `deploy-kubernetes` (the Helix API is not reachable from `ubuntu-latest`). |
+| `HELIX_TUNNEL_KEY` | `production` environment secret | Forward-only SSH key: `deploy-kubernetes` (on `ubuntu-latest`) tunnels to the LAN-only Helix API (`192.168.0.99:6443`). |
+| `HELIX_KNOWN_HOSTS`, `HELIX_TUNNEL_TARGET` | `production` environment variables | Helix's pinned SSH host key and the tunnel's `user@host`. |
 | `GITHUB_TOKEN` | the run's own token | Pushes the image to GHCR. There is deliberately **no `GHCR_PAT`**. |
 
 The `production` environment can hold a required reviewer if deploys should
@@ -119,11 +120,11 @@ an owner decision.
 
 ### Deploy
 
-The `deploy-kubernetes` job in `.github/workflows/deploy.yml` runs on the `helix-deploy`
-runner (the Helix API is LAN-only). It pins the image by digest with `kustomize
+The `deploy-kubernetes` job in `.github/workflows/deploy.yml` runs on `ubuntu-latest` and
+reaches the LAN-only Helix API through an SSH tunnel (`HELIX_TUNNEL_KEY`). It pins the image by digest with `kustomize
 edit set image`, applies `deploy/k8s/overlays/helix` with the `production`
-KUBECONFIG, and then waits for `kubectl argo rollouts status croccante -n
-croccante`. It runs on every `main` push that changes a shipped file and on a
+KUBECONFIG, and then waits until `kubectl argo rollouts status croccante -n
+croccante` reads Healthy (a first deploy) or Paused (a later one, ready to promote). It runs on every `main` push that changes a shipped file and on a
 dispatch with `target=helix`. Promotion is never automatic: run `kubectl argo
 rollouts promote` yourself. A first deploy has no active colour, so it goes
 active at once.
