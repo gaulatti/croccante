@@ -140,10 +140,17 @@ def safe_reason(error: BaseException, default: str) -> str:
     return reason if isinstance(reason, str) and _REASON.fullmatch(reason) else default
 
 
-def compose_url(url: str, key: str | None) -> str:
+# A Pompeii personal access token: the key of a condell service's ingest (condell#1 spec: a condell stream key is
+# `<streamId>?key=<PAT>`), not a platform stream key.
+CONDELL_PAT_PREFIX = "pmp_pat_"
+
+
+def compose_url(url: str, key: str | None, stream_id: str = "") -> str:
     """The target URL with its key applied: a path segment for RTMP(S), the passphrase for SRT.
 
-    The key is percent-encoded the way destination_store.build_url encodes a stream key.
+    A condell PAT on RTMP(S) becomes the condell stream key `<streamId>?key=<PAT>` (the next hop admits the
+    publisher by stream name and PAT). Any other key is a path segment, percent-encoded the way
+    destination_store.build_url encodes a stream key.
     """
     if key is None:
         return url
@@ -152,6 +159,8 @@ def compose_url(url: str, key: str | None) -> str:
     if urlsplit(url).scheme == "srt":
         separator = "&" if "?" in url else "?"
         return f"{url}{separator}passphrase={quote(key, safe='')}"
+    if key.startswith(CONDELL_PAT_PREFIX) and stream_id:
+        return f"{url.rstrip('/')}/{quote(stream_id, safe='-._~')}?key={quote(key, safe='')}"
     return f"{url.rstrip('/')}/{quote(key, safe='-._~')}"
 
 
@@ -411,7 +420,7 @@ class StreamEngine:
         for target in order.outputs:
             try:
                 key = target.key if target.key_ref is None else self._resolve_key(target.key_ref)
-                url = compose_url(target.url, key)
+                url = compose_url(target.url, key, order.stream_id)
             except Exception as exc:  # noqa: BLE001 - only the reason, never the value, is kept
                 failures[target.id] = safe_reason(exc, "key_unavailable")
                 continue
