@@ -59,6 +59,10 @@ spec:
             # croccante-ingest publishes it on NodePort 31951.
             - name: CONDELL_GRPC_BIND
               value: "0.0.0.0:50051"
+            # The ingest condell Capabilities advertises (NodePort 31935 on Helix's LAN address),
+            # which Alcántara hands to Alana as the render order's next hop (chain contract v1).
+            - name: CONDELL_INGEST_RTMP_URL
+              value: rtmp://192.168.0.99:31935/ingest
             # The condell Authorizer (Pompeii's Authorize). The SSH deploy passed the repository
             # variable CONDELL_AUTHORIZER_URL, which is unset, so the relay used the image default
             # (condell_runtime.DEFAULT_AUTHORIZER). The same value is pinned here.

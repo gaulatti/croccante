@@ -349,6 +349,7 @@ class RolloutContractTests(unittest.TestCase):
                 "AWS_REGION": "us-east-1",
                 "AWS_SHARED_CREDENTIALS_FILE": "/etc/croccante/secrets/aws/credentials",
                 "CONDELL_GRPC_BIND": f"0.0.0.0:{CONDELL_PORT}",
+                "CONDELL_INGEST_RTMP_URL": "rtmp://192.168.0.99:31935/ingest",
                 "CONDELL_AUTHORIZER_URL": "api.pompeii.gaulatti.com:443",
                 "CONTROL_TOKEN_FILE": CONTROL_TOKEN_PATH,
                 "CROCCANTE_ENVIRONMENT": "production",
@@ -697,3 +698,10 @@ class DeployWorkflowContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AdvertisedIngestTests(unittest.TestCase):
+    def test_control_server_advertises_the_configured_ingest(self):
+        source = _read(CONTROL_SERVER)
+        self.assertIn('ingest_rtmp_url=os.environ.get("CONDELL_INGEST_RTMP_URL", "").strip()', source)
+

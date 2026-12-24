@@ -666,6 +666,9 @@ ENGINE = condell_runtime.StreamEngine(
     host=ProgramHost(),
     resolve_key=condell_runtime.key_ref_resolver(lambda: destination_provider()),
     max_streams=REGISTRY.maximum,
+    # The ingest Capabilities advertises; Alcántara sends it to the render role as the next hop.
+    # Unset advertises nothing, and Alcántara then skips the render order (no-ingest-url).
+    ingest_rtmp_url=os.environ.get("CONDELL_INGEST_RTMP_URL", "").strip(),
     service_version=os.environ.get("CROCCANTE_BUILD_VERSION", "development"),
 )
 
