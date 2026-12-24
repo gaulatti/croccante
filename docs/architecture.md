@@ -235,13 +235,17 @@ publisher count leaves the `pattern` application out: its publisher is never adm
 
 ## LiveKit program monitor
 
-The Alcántara control panel shows the real program on air over WebRTC. `livekit_monitor.py` feeds every stream in
-`CROCCANTE_MONITOR_STREAMS` into LiveKit room `program-<streamId>` (the pinned contract the Alcántara backend
+The Alcántara control panel shows the real program on air over WebRTC. `livekit_monitor.py` feeds every condell
+stream Croccante holds (a live order or `/v1/programs` claim, which control-server writes to
+`$STATE_DIR/monitor/held.json` on its one-second sweep), plus any stream in the optional extra
+`CROCCANTE_MONITOR_STREAMS`, into LiveKit room `program-<streamId>` (the pinned contract the Alcántara backend
 mints subscribe-only tokens for), through one LiveKit RTMP Ingress per stream (`croccante-monitor-<streamId>`,
 found or created with the Ingress API and the key pair in `LIVEKIT_KEY_SECRET_ID`). Its ffmpeg copies Alana's
 stream while nginx has an admitted publisher for it, and the test pattern otherwise, switching within a second.
-It is independent of condell orders and destinations, and the Ingress stream key reaches ffmpeg only through the
-destination shim's environment. State per stream: `$STATE_DIR/monitor/<streamId>.state` (`pattern`, `relaying`,
+A stream that appears starts its feed within two seconds; one that is stopped or expires stops its ffmpeg and
+releases its Ingress (kept unfed and reused by name when the stream returns, so a blue/green colour whose lease
+lapses never deletes the key the other colour feeds). The monitor never changes an order or a destination, and the
+Ingress stream key reaches ffmpeg only through the destination shim's environment. State per stream: `$STATE_DIR/monitor/<streamId>.state` (`pattern`, `relaying`,
 `backoff`). The Ingress listens on Helix's LAN address only (`192.168.0.99:1936`, Alcántara's
 `infra/helix/compose.livekit.yml`).
 

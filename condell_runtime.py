@@ -641,6 +641,19 @@ class StreamEngine:
             stream.legacy, stream.holder, stream.order, stream.expired = True, LEGACY_PRINCIPAL, None, False
             stream.lease_expires = self._clock() + LEGACY_LEASE_SECONDS
 
+    def held_streams(self) -> list[str]:
+        """The streams held by a live order or a live /v1/programs claim, sorted: the program monitor's set.
+
+        A stopped or expired stream is not held, even while a publisher still flows into its ingest.
+        """
+        with self._lock:
+            self.sweep()
+            return sorted(
+                name for name, stream in self._streams.items()
+                if (stream.order is not None and not stream.expired)
+                or (stream.legacy and self._holder(stream) == LEGACY_PRINCIPAL)
+            )
+
     # --- status ----------------------------------------------------------
 
     def capabilities(self) -> wire.Capabilities:

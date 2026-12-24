@@ -367,11 +367,32 @@ def capture_tick(program: Program) -> None:
     program.capture.guard(action)
 
 
+MONITOR_HELD_FILE = STATE_DIR / "monitor" / "held.json"
+_published_held: list[str] | None = None
+
+
+def publish_held_streams(path: Path | None = None) -> None:
+    """Write the condell streams the engine holds for the program monitor (livekit_monitor.py), when they change."""
+    global _published_held
+    held = ENGINE.held_streams()
+    if held == _published_held:
+        return
+    target = path or MONITOR_HELD_FILE
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(target, json.dumps({"streams": held}, separators=(",", ":")))
+    except OSError as exc:
+        print(f"[control] monitor held streams not written ({type(exc).__name__})", flush=True)
+        return
+    _published_held = held
+
+
 def run_capture() -> None:
     while True:
         time.sleep(CAPTURE_INTERVAL_SECONDS)
         # Lapsed condell leases expire on the same once-a-second tick (croccante#50-1).
         ENGINE.sweep()
+        publish_held_streams()
         for _program_id, program in REGISTRY.items():
             capture_tick(program)
 

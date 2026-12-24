@@ -76,11 +76,10 @@ spec:
               value: aws
             - name: HANDOVER_TOKEN_FILE
               value: /etc/croccante/secrets/croccante-handover-token
-            # The program monitor (livekit_monitor.py): each stream here is fed, live or as the test pattern, into
-            # LiveKit room program-<streamId> for the Alcántara panel, through a LiveKit RTMP Ingress on Helix's LAN
-            # address. The API key pair is the Alcántara LiveKit key, read by secret id like a key_ref.
-            - name: CROCCANTE_MONITOR_STREAMS
-              value: modoitaliano.tv
+            # The program monitor (livekit_monitor.py): every condell stream Croccante holds is fed, live or as the
+            # test pattern, into LiveKit room program-<streamId> for the Alcántara panel, through a LiveKit RTMP
+            # Ingress on Helix's LAN address. The API key pair is the Alcántara LiveKit key, read by secret id like a
+            # key_ref. CROCCANTE_MONITOR_STREAMS (unset) would add streams monitored whether held or not.
             - name: CROCCANTE_MONITOR_RTMP_URL
               value: rtmp://192.168.0.99:1936/x
             - name: LIVEKIT_API_URL

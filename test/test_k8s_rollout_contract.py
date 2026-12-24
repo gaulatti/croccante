@@ -355,7 +355,6 @@ class RolloutContractTests(unittest.TestCase):
                 "CROCCANTE_ENVIRONMENT": "production",
                 "DESTINATION_SECRET_PROVIDER": "aws",
                 "HANDOVER_TOKEN_FILE": HANDOVER_TOKEN_PATH,
-                "CROCCANTE_MONITOR_STREAMS": "modoitaliano.tv",
                 "CROCCANTE_MONITOR_RTMP_URL": "rtmp://192.168.0.99:1936/x",
                 "LIVEKIT_API_URL": "https://livekit.alcantara.gaulatti.com",
                 "LIVEKIT_KEY_SECRET_ID": "media/livekit/croccante",

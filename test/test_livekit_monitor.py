@@ -215,6 +215,93 @@ class FeedTest(unittest.TestCase):
         self.assertEqual(self.state(), "backoff")
 
 
+class StoppingFeedTest(FeedTest):
+    def test_a_stop_ends_the_running_ffmpeg_and_no_new_one_starts(self):
+        process = FakeProcess([None] * 10, returncode=0)
+        feed = self.feed(FakeClient(["k"]), lambda: process)
+        feed.sleep = lambda _: feed.stop()
+        feed.run_forever()
+        self.assertTrue(process.terminated)
+        self.assertEqual(len(self.launched), 1)
+        self.assertFalse((self.root / "monitor" / "main.state").exists())
+
+
+class RecordingFeed:
+    def __init__(self, stream_id):
+        self.stream_id = stream_id
+        self.stopped = False
+
+    def stop(self):
+        self.stopped = True
+
+
+class MonitorTest(unittest.TestCase):
+    """The monitored set follows the condell streams Croccante holds (apply, stop, expiry), plus the extras."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.held = Path(self.directory.name) / "monitor" / "held.json"
+        self.started = []
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def monitor(self, extras=()):
+        return monitor.Monitor(self.held, list(extras), RecordingFeed, self.started.append)
+
+    def write(self, streams):
+        self.held.parent.mkdir(parents=True, exist_ok=True)
+        self.held.write_text(json.dumps({"streams": streams}))
+
+    def running(self, subject):
+        return sorted(subject.feeds)
+
+    def test_an_applied_stream_starts_its_monitor(self):
+        subject = self.monitor()
+        subject.reconcile()
+        self.assertEqual(self.started, [])
+        self.write(["modoitaliano.tv"])
+        subject.reconcile()
+        self.assertEqual([feed.stream_id for feed in self.started], ["modoitaliano.tv"])
+        subject.reconcile()
+        self.assertEqual(len(self.started), 1)  # reused, not restarted
+
+    def test_a_stopped_or_expired_stream_stops_its_monitor(self):
+        subject = self.monitor()
+        self.write(["a", "b"])
+        subject.reconcile()
+        feeds = {feed.stream_id: feed for feed in self.started}
+        self.write(["b"])
+        subject.reconcile()
+        self.assertTrue(feeds["a"].stopped)
+        self.assertFalse(feeds["b"].stopped)
+        self.assertEqual(self.running(subject), ["b"])
+        self.write(["a", "b"])
+        subject.reconcile()
+        self.assertEqual(self.running(subject), ["a", "b"])
+        self.assertEqual(len(self.started), 3)
+
+    def test_extras_stay_monitored_whether_held_or_not(self):
+        subject = self.monitor(["extra"])
+        subject.reconcile()
+        self.assertEqual(self.running(subject), ["extra"])
+        self.write(["extra", "x"])
+        subject.reconcile()
+        self.write([])
+        subject.reconcile()
+        self.assertEqual(self.running(subject), ["extra"])
+
+    def test_an_unreadable_file_keeps_the_last_set(self):
+        subject = self.monitor()
+        self.write(["a"])
+        subject.reconcile()
+        self.held.write_text("{torn")
+        subject.reconcile()
+        self.assertEqual(self.running(subject), ["a"])
+        self.write(["a", "../bad", 7])
+        self.assertEqual(monitor.held_streams(self.held), ["a"])
+
+
 class ConfigurationTest(unittest.TestCase):
     full = {
         "CROCCANTE_MONITOR_STREAMS": " modoitaliano.tv , other ",
@@ -223,8 +310,17 @@ class ConfigurationTest(unittest.TestCase):
         "LIVEKIT_KEY_SECRET_ID": "media/livekit/croccante",
     }
 
-    def test_off_without_streams(self):
+    def test_off_without_settings(self):
         self.assertIsNone(monitor.configuration({}))
+
+    def test_extras_are_optional(self):
+        extras, settings = monitor.configuration(dict(self.full, CROCCANTE_MONITOR_STREAMS=""))
+        self.assertEqual(extras, [])
+        self.assertEqual(settings["CROCCANTE_MONITOR_RTMP_URL"], "rtmp://192.168.0.99:1936/x")
+
+    def test_extras_without_settings_are_refused(self):
+        with self.assertRaises(ValueError):
+            monitor.configuration({"CROCCANTE_MONITOR_STREAMS": "main"})
 
     def test_reads_every_setting(self):
         streams, settings = monitor.configuration(self.full)

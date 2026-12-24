@@ -35,6 +35,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import condell_fakes
+import condell_runtime
+import livekit_monitor
 import destination_runtime
 import relay_metrics
 from destination_store import DestinationError
@@ -1151,6 +1153,25 @@ def _bare_handler(control, method: str, path: str, client: str, body: bytes):
     handler.send_header = lambda *_args: None
     handler.end_headers = lambda: None
     return handler
+
+
+class MonitorHeldStreamsTest(ControlServerCase):
+    """control-server hands the condell engine's held streams to the program monitor (livekit_monitor.py)."""
+
+    start_server = False
+
+    def test_the_held_file_follows_claims_and_their_lapse(self) -> None:
+        held = self.state_root / "monitor" / "held.json"
+        self.assertEqual(self.cs.MONITOR_HELD_FILE, held)
+        self.cs.publish_held_streams()
+        self.assertEqual(livekit_monitor.held_streams(held), [])
+        self.cs.ENGINE.legacy_claim("program-zz")
+        self.cs.publish_held_streams()
+        self.assertEqual(livekit_monitor.held_streams(held), ["program-zz"])
+        later = time.time() + condell_runtime.LEGACY_LEASE_SECONDS + 1
+        self.cs.ENGINE._clock = lambda: later
+        self.cs.publish_held_streams()
+        self.assertEqual(livekit_monitor.held_streams(held), [])
 
 
 class PublishAuthTest(ControlServerCase):

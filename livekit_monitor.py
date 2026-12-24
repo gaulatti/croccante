@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """The program monitor: Croccante feeds each monitored stream into LiveKit, for Alcántara's control panel.
 
-Owner's design (2026-12-24): Croccante feeds LiveKit and the panel receives the feed over WebRTC. Every stream in
-CROCCANTE_MONITOR_STREAMS gets one LiveKit RTMP Ingress, in room ``program-<streamId>`` (the pinned contract the
-Alcántara backend mints subscribe tokens for), and one ffmpeg that copies to it:
+Owner's design (2026-12-24): Croccante feeds LiveKit and the panel receives the feed over WebRTC. The monitored
+streams are the condell streams Croccante holds (a live order or /v1/programs claim; control-server writes them to
+``$STATE_DIR/monitor/held.json`` every second), plus any stream named in the optional CROCCANTE_MONITOR_STREAMS.
+A stream that appears gets one LiveKit RTMP Ingress, found by name or created, in room ``program-<streamId>`` (the
+pinned contract the Alcántara backend mints subscribe tokens for), and one ffmpeg that copies to it:
 
 - the stream Alana publishes, while nginx has an admitted publisher for it;
 - otherwise the relay's test pattern (pattern-gen.sh), so the monitor is active even when there is no source.
 
-It is independent of condell orders and destinations: it never touches a program's directory, only reads its
-publisher marker. The Ingress stream key is held in memory and reaches ffmpeg through the destination URL shim's
+A stream that is stopped or expires leaves the set: its ffmpeg stops and its Ingress is released (kept, unfed, and
+reused by name when the stream returns), so a blue/green colour whose lease lapses never deletes the key the other
+colour is feeding. It never touches a program's directory or an order, only reads the publisher marker. The Ingress stream key is held in memory and reaches ffmpeg through the destination URL shim's
 environment variable, never an argument, a file or a log line.
 
-Configuration (all required to run; with CROCCANTE_MONITOR_STREAMS empty the monitor does nothing):
-  CROCCANTE_MONITOR_STREAMS   comma-separated stream ids
+Configuration (the last three are required to run; with all three unset the monitor does nothing):
+  CROCCANTE_MONITOR_STREAMS   optional extra comma-separated stream ids, monitored whether held or not
   CROCCANTE_MONITOR_RTMP_URL  the Ingress RTMP base, e.g. rtmp://192.168.0.99:1936/x
   LIVEKIT_API_URL             LiveKit's HTTPS origin, for the Ingress API
   LIVEKIT_KEY_SECRET_ID       Secrets Manager secret with fields api_key and api_secret
@@ -165,6 +168,11 @@ class Feed:
         self.clock = clock
         self.key: str | None = None
         self.backoff = 1.0
+        self.stopped = threading.Event()
+
+    def stop(self) -> None:
+        """Ask the feed to end: its ffmpeg is stopped within a second and its Ingress released (kept for reuse)."""
+        self.stopped.set()
 
     def set_state(self, state: str) -> None:
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -185,6 +193,8 @@ class Feed:
                 self.set_state("backoff")
                 self._back_off()
                 return
+        if self.stopped.is_set():
+            return
         source = self.source()
         mode = "relaying" if source != self.pattern_url else "pattern"
         self.set_state(mode)
@@ -199,14 +209,12 @@ class Feed:
         started = self.clock()
         switched = False
         while process.poll() is None:
+            if self.stopped.is_set():
+                self._end(process)
+                return
             if self.source() != source:
                 switched = True
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+                self._end(process)
                 break
             self.sleep(1)
         if switched:
@@ -223,29 +231,95 @@ class Feed:
         self.set_state("backoff")
         self._back_off()
 
+    @staticmethod
+    def _end(process: subprocess.Popen) -> None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
     def _back_off(self) -> None:
+        # No ffmpeg runs during a back-off, so a stop that lands in one is honoured when it ends.
         self.sleep(self.backoff)
         self.backoff = min(self.backoff * 2, 30.0)
 
     def run_forever(self) -> None:
-        while True:
+        while not self.stopped.is_set():
             self.run_once()
+        try:
+            self.state_file.unlink()
+        except OSError:
+            pass
+        log(f"{self.stream_id}: stopped; ingress {ingress_name(self.stream_id)} released")
+
+
+def held_streams(path: Path) -> list[str] | None:
+    """The streams control-server says the condell engine holds, or None while the file is missing or unreadable."""
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    streams = document.get("streams") if isinstance(document, dict) else None
+    if not isinstance(streams, list):
+        return None
+    return sorted({item for item in streams if isinstance(item, str) and STREAM_ID.match(item)})
+
+
+class Monitor:
+    """Keeps one Feed per monitored stream: the held streams plus the configured extras."""
+
+    def __init__(
+        self,
+        held_file: Path,
+        extras: list[str],
+        make_feed: Callable[[str], Feed],
+        start: Callable[[Feed], None] | None = None,
+    ) -> None:
+        self.held_file = held_file
+        self.extras = list(extras)
+        self.make_feed = make_feed
+        self.start = start or (
+            lambda feed: threading.Thread(target=feed.run_forever, name=f"monitor-{feed.stream_id}", daemon=True).start()
+        )
+        self.feeds: dict[str, Feed] = {}
+        self.held: list[str] = []
+
+    def desired(self) -> set[str]:
+        held = held_streams(self.held_file)
+        if held is not None:
+            self.held = held
+        # A missing or torn file keeps the last set: a monitor is never cut by a read that failed.
+        return set(self.held) | set(self.extras)
+
+    def reconcile(self) -> None:
+        desired = self.desired()
+        for stream_id in sorted(set(self.feeds) - desired):
+            log(f"{stream_id}: no longer held; stopping its monitor")
+            self.feeds.pop(stream_id).stop()
+        for stream_id in sorted(desired - set(self.feeds)):
+            log(f"{stream_id}: held; starting its monitor")
+            feed = self.make_feed(stream_id)
+            self.feeds[stream_id] = feed
+            self.start(feed)
 
 
 def configuration(environ: Mapping[str, str]) -> tuple[list[str], dict[str, str]] | None:
-    """The monitored streams and settings, or None when the monitor is off. Raises on a partial configuration."""
+    """The extra streams and settings, or None when the monitor is off. Raises on a partial configuration."""
     streams = [item.strip() for item in environ.get("CROCCANTE_MONITOR_STREAMS", "").split(",") if item.strip()]
-    if not streams:
-        return None
     for stream in streams:
         if not STREAM_ID.match(stream):
             raise ValueError("CROCCANTE_MONITOR_STREAMS holds an invalid stream id")
-    settings = {}
-    for name in ("CROCCANTE_MONITOR_RTMP_URL", "LIVEKIT_API_URL", "LIVEKIT_KEY_SECRET_ID"):
-        value = environ.get(name, "").strip()
-        if not value:
-            raise ValueError(f"{name} is required when CROCCANTE_MONITOR_STREAMS is set")
-        settings[name] = value
+    names = ("CROCCANTE_MONITOR_RTMP_URL", "LIVEKIT_API_URL", "LIVEKIT_KEY_SECRET_ID")
+    settings = {name: environ.get(name, "").strip() for name in names}
+    if not any(settings.values()):
+        if streams:
+            raise ValueError("CROCCANTE_MONITOR_RTMP_URL is required when CROCCANTE_MONITOR_STREAMS is set")
+        return None
+    for name in names:
+        if not settings[name]:
+            raise ValueError(f"{name} is required to run the monitor")
     if not settings["CROCCANTE_MONITOR_RTMP_URL"].startswith("rtmp://"):
         raise ValueError("CROCCANTE_MONITOR_RTMP_URL must be an rtmp:// URL")
     if not settings["LIVEKIT_API_URL"].startswith("https://"):
@@ -260,21 +334,24 @@ def main(environ: Mapping[str, str] = os.environ) -> int:
         log(str(exc))
         return 1
     if configured is None:
-        log("no monitored streams; the monitor is off")
+        log("not configured; the monitor is off")
         return 0
-    streams, settings = configured
+    extras, settings = configured
     from destination_store import provider_from_environment
 
     secret_id = settings["LIVEKIT_KEY_SECRET_ID"]
     client = IngressClient(settings["LIVEKIT_API_URL"], lambda: provider_from_environment().current(secret_id))
     state_dir = Path(environ.get("STATE_DIR", "/run/croccante"))
     pattern_url = environ.get("PATTERN_URL", "rtmp://127.0.0.1:1935/pattern/main")
-    for stream in streams:
-        feed = Feed(stream, settings["CROCCANTE_MONITOR_RTMP_URL"], client, state_dir / "programs", pattern_url,
+
+    def make_feed(stream_id: str) -> Feed:
+        return Feed(stream_id, settings["CROCCANTE_MONITOR_RTMP_URL"], client, state_dir / "programs", pattern_url,
                     state_dir / "monitor")
-        threading.Thread(target=feed.run_forever, name=f"monitor-{stream}", daemon=True).start()
+
+    monitor = Monitor(state_dir / "monitor" / "held.json", extras, make_feed)
     while True:
-        time.sleep(3600)
+        monitor.reconcile()
+        time.sleep(2)
 
 
 if __name__ == "__main__":

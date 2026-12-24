@@ -422,6 +422,34 @@ class RuleTwoTest(EngineCase):
         self.assertTrue(self.engine.apply(OTHER, order())[1])
 
 
+class HeldStreamsTest(EngineCase):
+    """The program monitor's set (livekit_monitor.py): streams held by a live order or legacy claim."""
+
+    def test_apply_holds_a_stream_and_stop_releases_it(self) -> None:
+        self.assertEqual(self.engine.held_streams(), [])
+        self.engine.apply(CONTROLLER, order())
+        self.engine.apply(OTHER, order(stream_id="stream-b"))
+        self.assertEqual(self.engine.held_streams(), [STREAM, "stream-b"])
+        self.engine.stop(CONTROLLER, STREAM, 1)
+        self.assertEqual(self.engine.held_streams(), ["stream-b"])
+
+    def test_expiry_releases_it_even_while_a_publisher_flows(self) -> None:
+        self.engine.apply(CONTROLLER, order())
+        self.assertTrue(self.engine.publish(STREAM, PUBLISHING_CONTROLLER, "ingest", "7"))
+        self.clock.advance(59)
+        self.assertEqual(self.engine.held_streams(), [STREAM])
+        self.clock.advance(1)
+        self.assertEqual(self.engine.held_streams(), [])
+        self.engine.apply(CONTROLLER, order())
+        self.assertEqual(self.engine.held_streams(), [STREAM])
+
+    def test_a_legacy_claim_is_held_until_it_lapses(self) -> None:
+        self.engine.legacy_claim(STREAM)
+        self.assertEqual(self.engine.held_streams(), [STREAM])
+        self.clock.advance(runtime.LEGACY_LEASE_SECONDS + 1)
+        self.assertEqual(self.engine.held_streams(), [])
+
+
 class RuleThreeTest(EngineCase):
     """Rule 3: fencing by generation for the same holder."""
 
