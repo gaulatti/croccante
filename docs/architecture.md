@@ -67,9 +67,9 @@ destination that the healthcheck can reason about.
 | State      | Meaning                                                        |
 |------------|----------------------------------------------------------------|
 | `idle`     | Explicitly stopped. Nothing is being pushed.                    |
-| `waiting`  | Started, but no publisher has arrived in this session.          |
 | `relaying` | Publisher live; ffmpeg is copying the stream to this destination. |
 | `filler`   | Session open but publisher gone; the filler asset is looped out. |
+| `pattern`  | Session open with no source and no prepared filler (before the first publisher, or any condell stream): the test pattern is copied out. |
 | `backoff`  | The last attempt failed. Waiting before retrying.              |
 
 Backoff doubles from 1s to `RELAY_BACKOFF_MAX` (default 30s). A relay that ran
@@ -223,6 +223,27 @@ URLs, and keys never enter command records. The resolved selection is immutable
 until explicit Stop. The controller serializes commands and rejects a sequence
 number that is not newer than the last accepted command, preventing late
 delivery from reopening a session after a newer Stop.
+
+## Test pattern
+
+Croccante is active even when there is no source (owner, 2026-12-24). `pattern-gen.sh` runs one encoder for the
+whole relay: a PM5544-inspired card (the design Pioggia shows for Celesti's audio-only slots) with the date and a
+running clock, 1920x1080 at 30 fps, H.264 and silent AAC, published to the loopback-only nginx application
+`pattern` (`rtmp://127.0.0.1:1935/pattern/main`). A destination with no source copies it with `-c copy`, so the
+encode costs the same whatever the number of programs and destinations (about half a core). The healthcheck's nginx
+publisher count leaves the `pattern` application out: its publisher is never admitted.
+
+## LiveKit program monitor
+
+The Alcántara control panel shows the real program on air over WebRTC. `livekit_monitor.py` feeds every stream in
+`CROCCANTE_MONITOR_STREAMS` into LiveKit room `program-<streamId>` (the pinned contract the Alcántara backend
+mints subscribe-only tokens for), through one LiveKit RTMP Ingress per stream (`croccante-monitor-<streamId>`,
+found or created with the Ingress API and the key pair in `LIVEKIT_KEY_SECRET_ID`). Its ffmpeg copies Alana's
+stream while nginx has an admitted publisher for it, and the test pattern otherwise, switching within a second.
+It is independent of condell orders and destinations, and the Ingress stream key reaches ffmpeg only through the
+destination shim's environment. State per stream: `$STATE_DIR/monitor/<streamId>.state` (`pattern`, `relaying`,
+`backoff`). The Ingress listens on Helix's LAN address only (`192.168.0.99:1936`, Alcántara's
+`infra/helix/compose.livekit.yml`).
 
 ## Private control boundary
 

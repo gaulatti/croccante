@@ -70,6 +70,12 @@ check_program() {
             return 1
         fi
 
+        # Likewise the test pattern, sent while there is no source.
+        if [ "$state" = "pattern" ] && ! pid_alive "$PROGRAM_DIR/dest-$i.ffmpeg.pid"; then
+            echo "$STREAM_ID: supervisor $i claims to send the test pattern but has no ffmpeg"
+            return 1
+        fi
+
         i=$((i + 1))
     done
     return 0

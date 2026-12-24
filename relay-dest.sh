@@ -12,10 +12,14 @@
 #
 # Lifecycle:
 #   idle      — explicitly stopped; nothing is pushed
-#   waiting   — started but no publisher has arrived in this session
 #   relaying  — publisher live; ffmpeg copies the stream to this destination
 #   filler    — session open but publisher gone; the pre-encoded filler asset
 #               is looped to this destination so the outbound leg never starves
+#   pattern   — session open with no source and no prepared filler (before the
+#               first publisher, or a condell stream, which has no filler): the
+#               relay's test pattern (pattern-gen.sh) is copied to this
+#               destination. Owner, 2026-12-24: Croccante is active even when
+#               there is no source.
 #   backoff   — the last relay attempt failed; waiting before retrying
 #
 # The loop never exits. A publisher gap, a dead network, or a rejecting
@@ -91,30 +95,24 @@ while true; do
         continue
     fi
 
-    if [ -z "${APPLICATION:-}" ] && [ ! -f "$PUBLISHER_SEEN_FILE" ]; then
-        set_state waiting
-        sleep 1
-        continue
-    fi
-
     if [ -n "${APPLICATION:-}" ]; then
         MODE=relaying
         SRC="rtmp://127.0.0.1:1935/$APPLICATION/$STREAM_ID"
         log "relaying source to destination id: $DEST_ID"
-    else
+    elif [ -f "$PUBLISHER_SEEN_FILE" ] && SRC=$(active_filler_file); then
         MODE=filler
-        SRC=$(active_filler_file) || {
-            log "prepared filler unavailable for active session"
-            set_state backoff
-            sleep 1
-            continue
-        }
         log "publisher gone; filling destination id: $DEST_ID"
+    else
+        MODE=pattern
+        SRC="$PATTERN_URL"
+        log "no source; sending the test pattern to destination id: $DEST_ID"
     fi
     set_state "$MODE"
     metric_inc "dest-$IDX.attempt.total"
     if [ "$MODE" = filler ]; then
         metric_inc "dest-$IDX.filler-activation.total"
+    elif [ "$MODE" = pattern ]; then
+        metric_inc "dest-$IDX.pattern-activation.total"
     fi
 
     started=$(date +%s)
@@ -163,7 +161,7 @@ while true; do
             if ! session_started; then
                 kill "$ff" 2>/dev/null
                 break
-            elif [ "$MODE" = filler ]; then
+            elif [ "$MODE" = filler ] || [ "$MODE" = pattern ]; then
                 [ -f "$PUBLISHER_FILE" ] && { kill "$ff" 2>/dev/null; break; }
             else
                 [ -f "$PUBLISHER_FILE" ] || { kill "$ff" 2>/dev/null; break; }
@@ -197,9 +195,9 @@ while true; do
         continue
     fi
 
-    if [ "$MODE" = filler ] && [ -f "$PUBLISHER_FILE" ]; then
+    if { [ "$MODE" = filler ] || [ "$MODE" = pattern ]; } && [ -f "$PUBLISHER_FILE" ]; then
         # Expected: the publisher returned.
-        log "filler ended after ${elapsed}s; switching to live"
+        log "$MODE ended after ${elapsed}s; switching to live"
         metric_inc "dest-$IDX.result-transition.total"
         backoff=1
         continue

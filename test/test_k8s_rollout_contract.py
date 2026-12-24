@@ -355,6 +355,10 @@ class RolloutContractTests(unittest.TestCase):
                 "CROCCANTE_ENVIRONMENT": "production",
                 "DESTINATION_SECRET_PROVIDER": "aws",
                 "HANDOVER_TOKEN_FILE": HANDOVER_TOKEN_PATH,
+                "CROCCANTE_MONITOR_STREAMS": "modoitaliano.tv",
+                "CROCCANTE_MONITOR_RTMP_URL": "rtmp://192.168.0.99:1936/x",
+                "LIVEKIT_API_URL": "https://livekit.alcantara.gaulatti.com",
+                "LIVEKIT_KEY_SECRET_ID": "media/livekit/croccante",
             },
         )
 
@@ -475,7 +479,13 @@ class ServiceAndNetworkContractTests(unittest.TestCase):
         self.assertEqual(
             egress,
             [
-                {"to": [{"ipBlock": {"cidr": COPACABANA}}], "ports": [{"protocol": "TCP", "port": 1935}]},
+                {
+                    "to": [{"ipBlock": {"cidr": COPACABANA}}],
+                    # Copacabana, and LiveKit Ingress for the program monitor (livekit_monitor.py).
+                    "ports": [{"protocol": "TCP", "port": 1935}, {"protocol": "TCP", "port": 1936}],
+                },
+                # The Docker bridges Helix DNATs those host ports to (Copacabana, LiveKit Ingress), RTMP only.
+                {"to": [{"ipBlock": {"cidr": "172.16.0.0/12"}}], "ports": [{"protocol": "TCP", "port": 1935}]},
                 {
                     "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}}],
                     "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}],
