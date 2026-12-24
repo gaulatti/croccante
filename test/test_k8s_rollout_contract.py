@@ -662,8 +662,12 @@ class DeployWorkflowContractTests(unittest.TestCase):
         for token in ("/opt/croccante", "appleboy/ssh-action", "SERVER_HOST", "SERVER_SSH_KEY", "docker run"):
             self.assertNotIn(token, self.text, token)
 
-    def test_kubernetes_job_runs_on_helix_pool_with_production_kubeconfig(self):
-        self.assertIn("    runs-on: helix-deploy\n", self.kubernetes)
+    def test_kubernetes_job_runs_github_hosted_through_a_tunnel_with_production_kubeconfig(self):
+        # Never a designated self-hosted runner (owner rule): GitHub-hosted, tunnelled to Helix.
+        self.assertIn("    runs-on: ubuntu-latest\n", self.kubernetes)
+        self.assertIn("-L 127.0.0.1:6443:192.168.0.99:6443", self.kubernetes)
+        self.assertIn("StrictHostKeyChecking=yes", self.kubernetes)
+        self.assertIn("--server=https://127.0.0.1:6443 --tls-server-name=192.168.0.99", self.kubernetes)
         self.assertIn("    environment: production\n", self.kubernetes)
         self.assertIn("    needs: build\n", self.kubernetes)
         self.assertIn("KUBECONFIG_CONTENT: ${{ secrets.KUBECONFIG }}", self.kubernetes)
@@ -674,7 +678,8 @@ class DeployWorkflowContractTests(unittest.TestCase):
 
     def test_applies_helix_overlay_and_waits_for_the_rollout(self):
         self.assertIn("kubectl apply -k deploy/k8s/overlays/helix", self.kubernetes_code)
-        self.assertIn("kubectl argo rollouts status croccante -n croccante", self.kubernetes_code)
+        self.assertIn("kubectl argo rollouts status croccante -n croccante --watch=false", self.kubernetes_code)
+        self.assertIn("Paused*)", self.kubernetes_code)
 
     def test_kubernetes_job_never_promotes_or_calls_the_handover_api(self):
         for token in ("kubectl argo rollouts promote", "/internal/", "kind: Job"):

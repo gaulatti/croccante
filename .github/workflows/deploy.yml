@@ -128,7 +128,8 @@ jobs:
   # ── 2. Deploy to Helix: blue/green Argo Rollout (croccante#51-2, croccante#52-3) ──
   # The only deploy path: a push to main that changed a shipped file, or a manual dispatch with target=helix.
   # The SSH container-swap path and its host-file preflight are retired (croccante#52-3).
-  # The Helix API is LAN-only, so the job runs on the self-hosted helix-deploy pool, not ubuntu-latest.
+  # The Helix API is LAN-only. The job runs on ubuntu-latest and reaches it through an SSH tunnel:
+  # no self-hosted runner is designated to this repo (owner rule: runners are one first-come pool).
   # Promotion is manual (autoPromotionEnabled: false): this job never promotes, so a deploy never
   # replaces the colour that is on air. A first deploy has no active colour and goes active at once.
   deploy-kubernetes:
@@ -139,7 +140,7 @@ jobs:
       needs.build.outputs.shipped == 'true' &&
       (github.event_name == 'workflow_dispatch' || github.event_name == 'push') &&
       (github.event_name != 'workflow_dispatch' || github.event.inputs.target != 'cumulus-emergency')
-    runs-on: helix-deploy
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: production
     concurrency:
@@ -155,15 +156,18 @@ jobs:
           ref: ${{ env.SHIP_SHA }}
           persist-credentials: false
 
-      # Pinned versions. The runner's kubectl is used as-is; its version is not checked here.
-      - name: Install pinned kustomize and the Argo Rollouts plugin
+      # Pinned versions; kubectl matches Helix's Kubernetes minor.
+      - name: Install pinned kustomize, kubectl and the Argo Rollouts plugin
         env:
           KUSTOMIZE_VERSION: v5.4.3
+          KUBECTL_VERSION: v1.37.4
           ARGO_ROLLOUTS_VERSION: v1.11.0
         run: |
           set -eu
           bin="$RUNNER_TEMP/bin"
           mkdir -p "$bin"
+          curl -fsSL -o "$bin/kubectl" "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          chmod +x "$bin/kubectl"
           curl -fsSL -o "$RUNNER_TEMP/kustomize.tar.gz" "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F${KUSTOMIZE_VERSION}/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz"
           tar -xzf "$RUNNER_TEMP/kustomize.tar.gz" -C "$bin" kustomize
           curl -fsSL -o "$bin/kubectl-argo-rollouts" "https://github.com/argoproj/argo-rollouts/releases/download/${ARGO_ROLLOUTS_VERSION}/kubectl-argo-rollouts-linux-amd64"
@@ -171,7 +175,31 @@ jobs:
           rm -f "$RUNNER_TEMP/kustomize.tar.gz"
           echo "$bin" >> "$GITHUB_PATH"
 
-      # The production KUBECONFIG lives only in this job's file, removed by the last step.
+      # Helix's API server (192.168.0.99:6443) is LAN-only. The key in HELIX_TUNNEL_KEY can only
+      # forward to that one address (authorized_keys: restrict,port-forwarding,permitopen); it
+      # cannot run a shell. The host key is pinned in the HELIX_KNOWN_HOSTS variable.
+      - name: Open the SSH tunnel to Helix's API server
+        env:
+          TUNNEL_KEY: ${{ secrets.HELIX_TUNNEL_KEY }}
+          KNOWN_HOSTS: ${{ vars.HELIX_KNOWN_HOSTS }}
+          TUNNEL_TARGET: ${{ vars.HELIX_TUNNEL_TARGET }}
+        run: |
+          set -eu
+          fail() { echo "::error::$*"; exit 1; }
+          test -n "$TUNNEL_KEY" || fail "the HELIX_TUNNEL_KEY secret is empty"
+          test -n "$KNOWN_HOSTS" || fail "the HELIX_KNOWN_HOSTS variable is empty"
+          test -n "$TUNNEL_TARGET" || fail "the HELIX_TUNNEL_TARGET variable is empty"
+          umask 077
+          mkdir -p "$RUNNER_TEMP/ssh"
+          printf '%s\n' "$TUNNEL_KEY" > "$RUNNER_TEMP/ssh/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$RUNNER_TEMP/ssh/known_hosts"
+          ssh -f -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
+            -o UserKnownHostsFile="$RUNNER_TEMP/ssh/known_hosts" -o StrictHostKeyChecking=yes \
+            -o ControlMaster=yes -o ControlPath="$RUNNER_TEMP/ssh/ctl" \
+            -i "$RUNNER_TEMP/ssh/key" -L 127.0.0.1:6443:192.168.0.99:6443 "$TUNNEL_TARGET"
+
+      # The production KUBECONFIG lives only in this job's file, removed by the last step. It points
+      # at the tunnel; the server certificate is still checked against 192.168.0.99 (in its SANs).
       - name: Write the production KUBECONFIG
         env:
           KUBECONFIG_CONTENT: ${{ secrets.KUBECONFIG }}
@@ -181,6 +209,10 @@ jobs:
           umask 077
           printf '%s\n' "$KUBECONFIG_CONTENT" > "$RUNNER_TEMP/kubeconfig"
           echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+          export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+          cluster=$(kubectl config view --minify -o jsonpath='{.clusters[0].name}')
+          kubectl config set-cluster "$cluster" --server=https://127.0.0.1:6443 --tls-server-name=192.168.0.99 >/dev/null
+          kubectl version --request-timeout=20s >/dev/null || { echo "::error::cannot reach Helix's API server through the tunnel"; exit 1; }
 
       # Pin the image by digest: the Rollout runs exactly the image the build job pushed.
       - name: Pin the helix overlay to the built image digest
@@ -197,9 +229,25 @@ jobs:
         run: kubectl apply -k deploy/k8s/overlays/helix
 
       # With autoPromotionEnabled: false, promotion is a manual kubectl argo rollouts promote (docs/operations.md).
+      # A first deploy goes Healthy; a later one stops Paused with the new colour ready for that
+      # promote. Both are a finished deploy. Degraded, or neither within 900 s, fails the job.
       - name: Wait for the Rollout status
-        run: timeout 900 kubectl argo rollouts status croccante -n croccante
+        run: |
+          set -eu
+          deadline=$(( $(date +%s) + 900 ))
+          while :; do
+            status=$(kubectl argo rollouts status croccante -n croccante --watch=false 2>&1 || true)
+            case "$status" in
+              Healthy*) echo "Rollout Healthy"; exit 0 ;;
+              Paused*) echo "Rollout Paused: the new colour is ready for a manual promotion (docs/operations.md)"; exit 0 ;;
+              Degraded*) echo "::error::Rollout Degraded: $status"; exit 1 ;;
+            esac
+            [ "$(date +%s)" -lt "$deadline" ] || { echo "::error::Rollout not Healthy or Paused after 900 s: $status"; exit 1; }
+            sleep 10
+          done
 
-      - name: Remove the KUBECONFIG file
+      - name: Close the tunnel and remove the KUBECONFIG and key
         if: always()
-        run: rm -f "$RUNNER_TEMP/kubeconfig"
+        run: |
+          ssh -o ControlPath="$RUNNER_TEMP/ssh/ctl" -O exit helix 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/kubeconfig" "$RUNNER_TEMP/ssh"

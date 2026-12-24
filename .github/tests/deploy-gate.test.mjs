@@ -25,7 +25,7 @@ test('a push to main builds and deploys the shipped commit to Kubernetes without
 test('the SSH deploy job is gone; deploy-kubernetes is the only deploy job (croccante#52-3)', () => {
   assert.deepEqual(Object.keys(deploy.jobs).sort(), ['build', 'deploy-kubernetes']);
   assert.equal(deploy.jobs.deploy, undefined);
-  assert.equal(deploy.jobs['deploy-kubernetes']['runs-on'], 'helix-deploy');
+  assert.equal(deploy.jobs['deploy-kubernetes']['runs-on'], 'ubuntu-latest');
   assert.equal(deploy.jobs['deploy-kubernetes'].needs, 'build');
 });
 
