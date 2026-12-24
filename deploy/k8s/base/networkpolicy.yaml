@@ -44,6 +44,15 @@ spec:
       ports:
         - protocol: TCP
           port: 1935
+    # Copacabana runs in Docker on the Helix host. Docker DNATs 192.168.0.99:1935 to the container's
+    # bridge address before the policy is evaluated, so the rule above alone drops the relay. The
+    # copacabana_default bridge is 172.18.0.0/16; allow the Docker bridge range, RTMP only.
+    - to:
+        - ipBlock:
+            cidr: 172.16.0.0/12
+      ports:
+        - protocol: TCP
+          port: 1935
     - to:
         - namespaceSelector:
             matchLabels:
