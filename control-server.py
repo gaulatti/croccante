@@ -1020,7 +1020,7 @@ class Handler(BaseHTTPRequestHandler):
         ]
         for program_id, program in programs:
             prepared = sum(
-                1 for child in program.filler.program_root.iterdir()
+                1 for child in (program.filler.program_root.iterdir() if program.filler.program_root.is_dir() else ())
                 if child.is_dir() and not child.name.startswith(".") and program.filler.manifest(child.name)
             )
             lines.append(f'croccante_filler_prepared_versions{{program="{program_id}"}} {prepared}')
