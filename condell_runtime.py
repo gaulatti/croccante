@@ -80,6 +80,8 @@ _REASON = re.compile(r"^[a-z0-9_-]{1,64}$")
 OUTPUT_MODE_STATES = {
     "relaying": wire.LIVE,
     "filler": wire.STANDBY,
+    # The test pattern: the output is up, carrying no source (owner, 2026-12-24).
+    "pattern": wire.WAITING_FOR_SIGNAL,
     "waiting": wire.WAITING_FOR_SIGNAL,
     "idle": wire.WAITING_FOR_SIGNAL,
     "backoff": wire.FAILED,

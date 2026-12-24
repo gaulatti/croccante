@@ -21,6 +21,8 @@ RUN apk add --no-cache \
         py3-boto3 \
         py3-pip \
         ca-certificates \
+        font-dejavu \
+        tzdata \
     && update-ca-certificates \
     && mkdir -p /var/log/nginx /run/nginx /var/lib/croccante/as-aired
 
@@ -30,6 +32,8 @@ RUN python3 -m pip install --no-cache-dir --break-system-packages -r /tmp/requir
 COPY nginx.conf        /etc/nginx/nginx.conf
 COPY relay-lib.sh      /usr/local/bin/relay-lib.sh
 COPY relay-dest.sh     /usr/local/bin/relay-dest.sh
+COPY pattern-gen.sh    /usr/local/bin/pattern-gen.sh
+COPY livekit_monitor.py /usr/local/bin/livekit_monitor.py
 COPY healthcheck.sh    /usr/local/bin/healthcheck.sh
 COPY control-server.py /usr/local/bin/control-server.py
 COPY destination_store.py /usr/local/bin/destination_store.py
@@ -46,7 +50,7 @@ COPY mcp_*.py pompeii_client.py programs.py /usr/local/bin/
 COPY condell_*.py /usr/local/bin/
 COPY entrypoint.sh     /entrypoint.sh
 
-RUN chmod +x /entrypoint.sh /usr/local/bin/relay-*.sh /usr/local/bin/healthcheck.sh /usr/local/bin/control-server.py
+RUN chmod +x /entrypoint.sh /usr/local/bin/relay-*.sh /usr/local/bin/pattern-gen.sh /usr/local/bin/livekit_monitor.py /usr/local/bin/healthcheck.sh /usr/local/bin/control-server.py
 
 EXPOSE 1935
 EXPOSE 8081

@@ -9,6 +9,9 @@
 STATE_DIR="${STATE_DIR:-/run/croccante}"
 PROGRAMS_DIR="$STATE_DIR/programs"
 
+# The test pattern pattern-gen.sh publishes, for every program and destination with no source.
+PATTERN_URL="${PATTERN_URL:-rtmp://127.0.0.1:1935/pattern/main}"
+
 # Durable immutable versions prepared by the authenticated control service.
 FILLER_STORE_DIR="${FILLER_STORE_DIR:-/var/lib/croccante/fillers}"
 
@@ -80,7 +83,14 @@ session_started() {
 # Number of publishers nginx itself believes are connected. This is the
 # authority on whether a stream is arriving; our own state files only reflect
 # whether the control server admitted it.
+# One per publishing stream. The pattern application is left out: its publisher is the relay's own
+# generator, never admitted.
 nginx_publisher_count() {
     wget -q -O - "http://127.0.0.1:8080/stat" 2>/dev/null \
-        | tr '>' '>\n' | grep -c '<publishing' || true
+        | tr '<' '\n' \
+        | awk '/^application>/ { next_name = 1; next }
+               next_name && /^name>/ { app = substr($0, 6); next_name = 0 }
+               /^stream>/ { counted = 0 }
+               /^publishing/ && app != "pattern" && !counted { n++; counted = 1 }
+               END { print n + 0 }'
 }

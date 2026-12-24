@@ -7,8 +7,8 @@
 #   50051  condell StreamControl from the LAN (Alcantara's host reaches NodePort 31951).
 #   8081 (the control API) stays closed.
 # Egress:
-#   1935 to Copacabana (192.168.0.99/32), DNS to kube-system, and 443 for AWS Secrets Manager
-#   and the condell Authorizer (api.pompeii.gaulatti.com:443). AWS publishes no fixed address,
+#   1935 to Copacabana and 1936 to LiveKit Ingress (both 192.168.0.99/32), DNS to kube-system, and 443 for AWS Secrets Manager,
+#   the condell Authorizer (api.pompeii.gaulatti.com:443) and LiveKit's API (livekit.alcantara.gaulatti.com). AWS publishes no fixed address,
 #   so 443 is open to any address.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -44,9 +44,14 @@ spec:
       ports:
         - protocol: TCP
           port: 1935
+        # The LiveKit Ingress RTMP listener, for the program monitor (livekit_monitor.py).
+        - protocol: TCP
+          port: 1936
     # Copacabana runs in Docker on the Helix host. Docker DNATs 192.168.0.99:1935 to the container's
     # bridge address before the policy is evaluated, so the rule above alone drops the relay. The
-    # copacabana_default bridge is 172.18.0.0/16; allow the Docker bridge range, RTMP only.
+    # copacabana_default bridge is 172.18.0.0/16; allow the Docker bridge range, RTMP only. LiveKit Ingress
+    # (192.168.0.99:1936, the program monitor) is DNATed the same way, to its container's port 1935 on
+    # the alcantara-livekit bridge, so this rule carries it too.
     - to:
         - ipBlock:
             cidr: 172.16.0.0/12
