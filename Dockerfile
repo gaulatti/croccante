@@ -34,6 +34,7 @@ COPY healthcheck.sh    /usr/local/bin/healthcheck.sh
 COPY control-server.py /usr/local/bin/control-server.py
 COPY destination_store.py /usr/local/bin/destination_store.py
 COPY destination_runtime.py /usr/local/bin/destination_runtime.py
+COPY handover.py       /usr/local/bin/handover.py
 COPY --from=destination-shim-builder /tmp/croccante-destination-shim.so /usr/local/lib/croccante-destination-shim.so
 COPY relay_metrics.py  /usr/local/bin/relay_metrics.py
 COPY filler_store.py   /usr/local/bin/filler_store.py
