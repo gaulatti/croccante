@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -230,7 +231,13 @@ class FillerStore:
         self.program_id = program_id
         self.exact_profiles = exact_profiles
         self.program_root = root / hashlib.sha256(program_id.encode()).hexdigest()
-        self.program_root.mkdir(parents=True, exist_ok=True)
+        try:
+            self.program_root.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            # On Helix the fillers volume is mounted read-only. A condell stream never uses fillers and must
+            # still start; preparing a filler there fails later, on its own write.
+            if error.errno not in (errno.EROFS, errno.EACCES):
+                raise
 
     def version_dir(self, version: str) -> Path:
         if not IDENTIFIER.fullmatch(version):
@@ -337,6 +344,8 @@ class FillerStore:
 
     def cleanup(self, active_version: str | None, retain: int = 3) -> None:
         versions = []
+        if not self.program_root.is_dir():
+            return
         for child in self.program_root.iterdir():
             if child.is_dir() and not child.name.startswith(".") and self.manifest(child.name):
                 versions.append(child)
