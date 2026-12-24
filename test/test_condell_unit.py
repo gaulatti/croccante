@@ -610,6 +610,15 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(runtime.compose_url("srt://h:9000", "pass/word"), "srt://h:9000?passphrase=pass%2Fword")
         self.assertEqual(runtime.compose_url("srt://h:9000?streamid=x", "p"), "srt://h:9000?streamid=x&passphrase=p")
         self.assertEqual(runtime.compose_url("rtmp://h/live", None), "rtmp://h/live")
+
+    def test_compose_url_turns_a_condell_pat_into_the_condell_stream_key(self) -> None:
+        # condell#1: a condell service admits `<streamId>?key=<PAT>`; platform keys stay a path segment.
+        self.assertEqual(
+            runtime.compose_url("rtmp://192.168.0.99:1935/live/", "pmp_pat_Ab_1", "modoitaliano.tv"),
+            "rtmp://192.168.0.99:1935/live/modoitaliano.tv?key=pmp_pat_Ab_1",
+        )
+        self.assertEqual(runtime.compose_url("rtmp://h/live", "pmp_pat_x"), "rtmp://h/live/pmp_pat_x")
+        self.assertEqual(runtime.compose_url("rtmp://h/live", "yt-key", "s"), "rtmp://h/live/yt-key")
         for key in ("", "x" * 513, "tab\tkey", "new\nline"):
             with self.subTest(key=key), self.assertRaises(DestinationError):
                 runtime.compose_url("rtmp://h/live", key)
