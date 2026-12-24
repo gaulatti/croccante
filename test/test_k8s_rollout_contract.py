@@ -31,8 +31,10 @@ CONTROL_SERVER = ROOT / "control-server.py"
 CONDELL_RUNTIME = ROOT / "condell_runtime.py"
 
 # Pinned chain contract v1 (croccante#52).
-CONTROL_TOKEN_PATH = "/run/secrets/croccante-control-token"
-HANDOVER_TOKEN_PATH = "/run/secrets/croccante-handover-token"
+# Not /run/secrets: CRI-O on Helix mounts its own empty /run/secrets over anything there.
+IMAGE_CONTROL_TOKEN_DEFAULT = "/run/secrets/croccante-control-token"
+CONTROL_TOKEN_PATH = "/etc/croccante/secrets/croccante-control-token"
+HANDOVER_TOKEN_PATH = "/etc/croccante/secrets/croccante-handover-token"
 CONDELL_PORT = 50051
 CONDELL_NODE_PORT = 31951
 INGEST_NODE_PORT = 31935
@@ -345,9 +347,10 @@ class RolloutContractTests(unittest.TestCase):
             environment,
             {
                 "AWS_REGION": "us-east-1",
-                "AWS_SHARED_CREDENTIALS_FILE": "/run/secrets/aws/credentials",
+                "AWS_SHARED_CREDENTIALS_FILE": "/etc/croccante/secrets/aws/credentials",
                 "CONDELL_GRPC_BIND": f"0.0.0.0:{CONDELL_PORT}",
                 "CONDELL_AUTHORIZER_URL": "api.pompeii.gaulatti.com:443",
+                "CONTROL_TOKEN_FILE": CONTROL_TOKEN_PATH,
                 "CROCCANTE_ENVIRONMENT": "production",
                 "DESTINATION_SECRET_PROVIDER": "aws",
                 "HANDOVER_TOKEN_FILE": HANDOVER_TOKEN_PATH,
@@ -385,7 +388,7 @@ class RolloutContractTests(unittest.TestCase):
                 "state": "/var/lib/croccante/state",
                 "as-aired": "/var/lib/croccante/as-aired",
                 "fillers": "/var/lib/croccante/fillers",
-                "aws-credentials": "/run/secrets/aws",
+                "aws-credentials": "/etc/croccante/secrets/aws",
                 "control-token": CONTROL_TOKEN_PATH,
                 "handover-token": HANDOVER_TOKEN_PATH,
             },
@@ -555,12 +558,15 @@ class TokenMountContractTests(unittest.TestCase):
         self.mounts = {mount["name"]: mount for mount in _container(rollout)["volumeMounts"]}
         self.environment = {item["name"]: item.get("value") for item in _container(rollout)["env"]}
 
-    def test_control_token_is_mounted_where_entrypoint_reads_it(self):
+    def test_control_token_is_mounted_where_control_token_file_points(self):
+        # Both readers honour CONTROL_TOKEN_FILE; the pod sets it off the image default.
         match = re.search(r'CONTROL_TOKEN_FILE="\$\{CONTROL_TOKEN_FILE:-([^}]+)\}"', _read(ENTRYPOINT))
         self.assertIsNotNone(match)
-        self.assertEqual(match.group(1), CONTROL_TOKEN_PATH)
-        self.assertIn(f'os.environ.get("CONTROL_TOKEN_FILE", "{CONTROL_TOKEN_PATH}")', _read(CONTROL_SERVER))
-        self.assertNotIn("CONTROL_TOKEN_FILE", self.environment)
+        self.assertEqual(match.group(1), IMAGE_CONTROL_TOKEN_DEFAULT)
+        self.assertIn(f'os.environ.get("CONTROL_TOKEN_FILE", "{IMAGE_CONTROL_TOKEN_DEFAULT}")', _read(CONTROL_SERVER))
+        self.assertEqual(self.environment["CONTROL_TOKEN_FILE"], CONTROL_TOKEN_PATH)
+        for mount in self.mounts.values():
+            self.assertFalse(mount["mountPath"].startswith("/run/secrets"), mount["name"])
         self.assertEqual(self.mounts["control-token"], {"name": "control-token", "mountPath": CONTROL_TOKEN_PATH, "subPath": "token", "readOnly": True})
 
     def test_handover_token_is_mounted_where_handover_token_file_points(self):

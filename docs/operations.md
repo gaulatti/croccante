@@ -86,9 +86,9 @@ inside 30000–32767 and below the ephemeral range.
 | `Service/croccante-ingest` | The active colour. NodePort `31935` to `1935` (RTMP) and NodePort `31951` to `50051` (condell). `externalTrafficPolicy: Local`, so the NetworkPolicy sees the client address. |
 | `Service/croccante-preview` | ClusterIP `1935` and `8081`. The preview colour. |
 | `NetworkPolicy/croccante-relay` | Ingress: `1935` from namespace `alana` and from `192.168.0.0/16`; `50051` (condell) from `192.168.0.0/16`; no ingress to `8081`. Egress: TCP `1935` to `192.168.0.99/32` (Copacabana), DNS to `kube-system`, TCP `443` (AWS Secrets Manager and the Authorizer). |
-| `ExternalSecret/croccante-aws` | `k8s/croccante/aws-credentials` into Secret `croccante-aws-credentials`, mounted at `/run/secrets/aws`. |
-| `ExternalSecret/croccante-control-token` | `k8s/croccante/control-token` into Secret `croccante-control-token`, mounted read-only at `/run/secrets/croccante-control-token` (the path `entrypoint.sh` reads). |
-| `ExternalSecret/croccante-handover-token` | `k8s/croccante/handover-token` into Secret `croccante-handover-token`, mounted read-only at `/run/secrets/croccante-handover-token`, named by `HANDOVER_TOKEN_FILE`. |
+| `ExternalSecret/croccante-aws` | `k8s/croccante/aws-credentials` into Secret `croccante-aws-credentials`, mounted at `/etc/croccante/secrets/aws`. |
+| `ExternalSecret/croccante-control-token` | `k8s/croccante/control-token` into Secret `croccante-control-token`, mounted read-only at `/etc/croccante/secrets/croccante-control-token`, named by `CONTROL_TOKEN_FILE`. Not `/run/secrets`: CRI-O on Helix mounts its own empty `/run/secrets` (Fedora's containers `mounts.conf`), which hides anything mounted there. |
+| `ExternalSecret/croccante-handover-token` | `k8s/croccante/handover-token` into Secret `croccante-handover-token`, mounted read-only at `/etc/croccante/secrets/croccante-handover-token`, named by `HANDOVER_TOKEN_FILE`. |
 | `PersistentVolumeClaim/croccante-fillers` | local-path, 5Gi, mounted read-only into both colours. |
 | Ephemeral claims | `state` (1Gi) and `as-aired` (10Gi) per pod. They are removed with the pod. |
 

@@ -6,9 +6,10 @@
 # is manual (kubectl argo rollouts promote).
 #
 # The control token and the handover token come from ExternalSecrets (externalsecret.yaml).
-# Each is mounted read-only as a single file at the path the relay reads:
-# /run/secrets/croccante-control-token (entrypoint.sh and control-server.py default) and
-# /run/secrets/croccante-handover-token (named by HANDOVER_TOKEN_FILE). Until the owner stores
+# Each is mounted read-only as a single file under /etc/croccante/secrets, named by
+# CONTROL_TOKEN_FILE and HANDOVER_TOKEN_FILE. Not /run/secrets (the image default): CRI-O on
+# Helix mounts its own empty /run/secrets (Fedora's containers mounts.conf), which hides
+# anything mounted there. Until the owner stores
 # both values in Secrets Manager, the Secrets do not exist and the pods wait in ContainerCreating.
 # A subPath mount does not follow a rotated value: restart the pods after a rotation.
 #
@@ -53,7 +54,7 @@ spec:
             - name: AWS_REGION
               value: us-east-1
             - name: AWS_SHARED_CREDENTIALS_FILE
-              value: /run/secrets/aws/credentials
+              value: /etc/croccante/secrets/aws/credentials
             # condell StreamControl listens on every pod address (the image default is loopback);
             # croccante-ingest publishes it on NodePort 31951.
             - name: CONDELL_GRPC_BIND
@@ -63,12 +64,14 @@ spec:
             # (condell_runtime.DEFAULT_AUTHORIZER). The same value is pinned here.
             - name: CONDELL_AUTHORIZER_URL
               value: "api.pompeii.gaulatti.com:443"
+            - name: CONTROL_TOKEN_FILE
+              value: /etc/croccante/secrets/croccante-control-token
             - name: CROCCANTE_ENVIRONMENT
               value: production
             - name: DESTINATION_SECRET_PROVIDER
               value: aws
             - name: HANDOVER_TOKEN_FILE
-              value: /run/secrets/croccante-handover-token
+              value: /etc/croccante/secrets/croccante-handover-token
           resources:
             requests:
               cpu: 500m
@@ -85,14 +88,14 @@ spec:
               mountPath: /var/lib/croccante/fillers
               readOnly: true
             - name: aws-credentials
-              mountPath: /run/secrets/aws
+              mountPath: /etc/croccante/secrets/aws
               readOnly: true
             - name: control-token
-              mountPath: /run/secrets/croccante-control-token
+              mountPath: /etc/croccante/secrets/croccante-control-token
               subPath: token
               readOnly: true
             - name: handover-token
-              mountPath: /run/secrets/croccante-handover-token
+              mountPath: /etc/croccante/secrets/croccante-handover-token
               subPath: token
               readOnly: true
       volumes:
