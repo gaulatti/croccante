@@ -485,6 +485,13 @@ class StreamEngine:
             self._host.start(stream.stream_id, outputs, application)
         except Exception as exc:  # noqa: BLE001 - reported per output, key-free
             reason = safe_reason(exc, "supervisor_start_failed")
+            # The exception type and the frame that raised it, never its message (which may carry a URL and key).
+            frame = exc.__traceback__
+            while frame is not None and frame.tb_next is not None:
+                frame = frame.tb_next
+            where = f"{frame.tb_frame.f_code.co_filename.rsplit('/', 1)[-1]}:{frame.tb_lineno}" if frame else ""
+            self._audit_sink({"action": "start", "decision": "refused", "reason": reason,
+                              "stream_id": stream.stream_id, "error": type(exc).__name__, "where": where})
             return {output.id: reason for output in outputs}
         stream.running = outputs
         return {}
