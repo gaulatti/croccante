@@ -90,8 +90,11 @@ spec:
             requests:
               cpu: 500m
               memory: 1Gi
+            # Each slate encoder is capped at two threads (pattern_gen.py); at
+            # the old limit of 2 the pod was throttled in every period and the
+            # relays to Copacabana stalled (2026-12-24).
             limits:
-              cpu: "2"
+              cpu: "8"
               memory: 2Gi
           volumeMounts:
             - name: state

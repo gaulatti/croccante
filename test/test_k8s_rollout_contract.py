@@ -49,6 +49,8 @@ QUOTA_REQUESTS_CPU = 4
 QUOTA_REQUESTS_MEMORY = 8 * 1024**3
 QUOTA_PVCS = 10
 LIMITRANGE_DEFAULT_LIMIT_CPU = 2
+# Three two-thread slate encoders plus the relays; the namespace sets no maximum.
+ROLLOUT_LIMIT_CPU = 8
 LIMITRANGE_DEFAULT_LIMIT_MEMORY = 2 * 1024**3
 
 _INT = re.compile(r"-?\d+")
@@ -376,7 +378,8 @@ class RolloutContractTests(unittest.TestCase):
         limit_memory = _quantity(resources["limits"]["memory"])
         self.assertEqual(request_cpu, 0.5)
         self.assertEqual(request_memory, 1024**3)
-        self.assertEqual(limit_cpu, LIMITRANGE_DEFAULT_LIMIT_CPU)
+        self.assertEqual(limit_cpu, ROLLOUT_LIMIT_CPU)
+        self.assertGreater(limit_cpu, LIMITRANGE_DEFAULT_LIMIT_CPU)
         self.assertEqual(limit_memory, LIMITRANGE_DEFAULT_LIMIT_MEMORY)
         self.assertLessEqual(request_cpu, limit_cpu)
         self.assertLessEqual(request_memory, limit_memory)

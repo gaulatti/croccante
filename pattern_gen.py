@@ -103,13 +103,16 @@ def encoder_command(card: Path, arc: Path, slate: dict, url: str) -> list[str]:
              f"[0:v][arc]overlay=x={x}:y={y}:format=auto,{clock},format=yuv420p[v]")
     tone = ("aevalsrc=0.1*sin(2*PI*1000*t)|0.1*sin(2*PI*1000*t):s=48000" if slate["tone"]
             else "anullsrc=r=48000:cl=stereo")
-    return ["ffmpeg", "-hide_banner", "-loglevel", "error",
+    # Two threads each for the filters and x264: uncapped, one slate took up to
+    # 3 of Helix's 24 cores, and three slates starved the relays under the
+    # pod's CPU limit (broken HLS on 2026-12-24).
+    return ["ffmpeg", "-hide_banner", "-loglevel", "error", "-filter_complex_threads", "2",
             "-re", "-loop", "1", "-framerate", "30", "-i", str(card),
             "-re", "-loop", "1", "-framerate", "30", "-i", str(arc),
             "-f", "lavfi", "-i", tone,
             "-filter_complex", video, "-map", "[v]", "-map", "2:a",
             "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "high", "-bf", "0",
-            "-r", "30", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
+            "-threads", "2", "-r", "30", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
             "-b:v", "2500k", "-maxrate", "2500k", "-bufsize", "5000k",
             "-c:a", "aac", "-b:a", "128k", "-f", "flv", url]
 
