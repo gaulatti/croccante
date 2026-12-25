@@ -43,3 +43,14 @@ class SlateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SlateEncoderTests(unittest.TestCase):
+    def test_the_encoder_is_capped_at_two_threads(self):
+        """Uncapped, three slates starved the relays under the pod's CPU limit (2026-12-24)."""
+        import pattern_gen
+
+        command = pattern_gen.encoder_command(Path("card.png"), Path("arc.png"), {"tone": False}, "rtmp://x/y")
+        self.assertEqual(command[command.index("-threads") + 1], "2")
+        self.assertEqual(command[command.index("-filter_complex_threads") + 1], "2")
+        self.assertLess(command.index("-filter_complex_threads"), command.index("-i"))
