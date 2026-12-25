@@ -83,7 +83,8 @@ jobs:
           shipped=false
           while IFS= read -r path; do
             case "$path" in
-              Dockerfile|nginx.conf|entrypoint.sh|healthcheck.sh|relay-lib.sh|relay-dest.sh|relay-start.sh|relay-stop.sh|control-server.py|as_aired_capture.py|capture_runtime.py|recording_manifest.py|destination_runtime.py|destination_store.py|destination_url_shim.c|filler_store.py|relay_metrics.py)
+              */*) ;;  # only root files are in the image: test/ and deploy/ never ship
+              Dockerfile|nginx.conf|entrypoint.sh|healthcheck.sh|relay-lib.sh|relay-dest.sh|relay-start.sh|relay-stop.sh|destination_url_shim.c|*.py)
                 shipped=true ;;
             esac
           done <<EOF
