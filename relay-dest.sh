@@ -157,7 +157,12 @@ while true; do
     # relaying that means the publisher vanished, in filler it means the
     # publisher came back and we must stop pushing black frames over them.
     (
+        # An output that has stayed up for RELAY_ERROR_CLEAR_SECONDS has recovered: its last error no longer
+        # describes it, so the condell status stops reporting it.
+        alive=0
         while kill -0 "$ff" 2>/dev/null; do
+            alive=$((alive + 1))
+            [ "$alive" -eq "${RELAY_ERROR_CLEAR_SECONDS:-10}" ] && rm -f "$ERROR_FILE"
             if ! session_started; then
                 kill "$ff" 2>/dev/null
                 break
