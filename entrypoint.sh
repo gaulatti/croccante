@@ -33,7 +33,7 @@ atomic_write "$STATE_DIR/control.pid" "$!"
 
 # The test pattern for every destination with no source, and the LiveKit program monitor (the Alcántara
 # panel's on-air feed). Both loop on their own until nginx accepts them; neither is PID 1.
-/usr/local/bin/pattern-gen.sh &
+/usr/local/bin/pattern_gen.py &
 /usr/local/bin/livekit_monitor.py &
 
 # ── nginx takes over as the foreground process ───────────────────────────────

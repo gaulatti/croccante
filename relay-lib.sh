@@ -9,8 +9,14 @@
 STATE_DIR="${STATE_DIR:-/run/croccante}"
 PROGRAMS_DIR="$STATE_DIR/programs"
 
-# The test pattern pattern-gen.sh publishes, for every program and destination with no source.
+# The test pattern pattern_gen.py publishes, for every program and destination with no source.
 PATTERN_URL="${PATTERN_URL:-rtmp://127.0.0.1:1935/pattern/main}"
+
+# The channel's own no-source slate once pattern_gen.py has it running, else the generic one.
+slate_url() {
+    _ready="$STATE_DIR/slates/$STREAM_ID.ready"
+    if [ -f "$_ready" ]; then cat "$_ready"; else printf '%s\n' "$PATTERN_URL"; fi
+}
 
 # Durable immutable versions prepared by the authenticated control service.
 FILLER_STORE_DIR="${FILLER_STORE_DIR:-/var/lib/croccante/fillers}"

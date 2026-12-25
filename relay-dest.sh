@@ -17,7 +17,7 @@
 #               is looped to this destination so the outbound leg never starves
 #   pattern   — session open with no source and no prepared filler (before the
 #               first publisher, or a condell stream, which has no filler): the
-#               relay's test pattern (pattern-gen.sh) is copied to this
+#               relay's test pattern (pattern_gen.py) is copied to this
 #               destination. Owner, 2026-12-24: Croccante is active even when
 #               there is no source.
 #   backoff   — the last relay attempt failed; waiting before retrying
@@ -104,7 +104,7 @@ while true; do
         log "publisher gone; filling destination id: $DEST_ID"
     else
         MODE=pattern
-        SRC="$PATTERN_URL"
+        SRC=$(slate_url)
         log "no source; sending the test pattern to destination id: $DEST_ID"
     fi
     set_state "$MODE"
@@ -168,6 +168,8 @@ while true; do
                 break
             elif [ "$MODE" = filler ] || [ "$MODE" = pattern ]; then
                 [ -f "$PUBLISHER_FILE" ] && { kill "$ff" 2>/dev/null; break; }
+                # The channel's own slate became ready (or went away) under the generic one: switch to it.
+                [ "$MODE" = pattern ] && [ "$(slate_url)" != "$SRC" ] && { kill "$ff" 2>/dev/null; break; }
             else
                 [ -f "$PUBLISHER_FILE" ] || { kill "$ff" 2>/dev/null; break; }
             fi

@@ -226,12 +226,19 @@ delivery from reopening a session after a newer Stop.
 
 ## Test pattern
 
-Croccante is active even when there is no source (owner, 2026-12-24). `pattern-gen.sh` runs one encoder for the
-whole relay: a PM5544-inspired card (the design Pioggia shows for Celesti's audio-only slots) with the date and a
-running clock, 1920x1080 at 30 fps, H.264 and silent AAC, published to the loopback-only nginx application
-`pattern` (`rtmp://127.0.0.1:1935/pattern/main`). A destination with no source copies it with `-c copy`, so the
-encode costs the same whatever the number of programs and destinations (about half a core). The healthcheck's nginx
-publisher count leaves the `pattern` application out: its publisher is never admitted.
+Croccante is active even when there is no source (owner, 2026-12-24). `pattern_gen.py` runs one slate encoder per
+held channel plus a generic one: SMPTE bars, the channel's ident, a reference ring whose gradient arc turns (so a
+frozen picture is obvious), the format in its centre and a running clock, 1920x1080 at 30 fps, H.264 and AAC with
+1 kHz tone at -20 dBFS unless the channel turns it off. Each publishes to the loopback-only nginx application
+`pattern` (a channel as `ch-<stream id>`, the generic one as `main`). A destination with no source copies its
+channel's slate with `-c copy` once `$STATE_DIR/slates/<stream id>.ready` exists, else the generic one, so a
+channel's encode costs the same whatever its number of destinations. The healthcheck's nginx publisher count
+leaves the `pattern` application out: its publisher is never admitted.
+
+A channel's slate comes from its condell order's labels (opaque to condell v1); `slate.py` is the contract:
+`slate.title` (default: the stream id), `slate.subtitle` (default `MASTER CONTROL`), `slate.location`,
+`slate.timezone` (IANA, default `America/New_York`) and `slate.tone` (`on`/`off`, default on). Alcántara sets
+them from the program's settings. control-server writes them to `$STATE_DIR/slates/slates.json` every second.
 
 ## LiveKit program monitor
 

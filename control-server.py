@@ -47,6 +47,7 @@ import mcp_metrics
 import mcp_oauth
 import pompeii_client
 import relay_metrics
+from slate import slate_from_labels
 from filler_store import FillerStore, PreparationError, canonical_json
 from handover import HandoverError, ProgramBinding
 from mcp_auth import Reply
@@ -387,12 +388,33 @@ def publish_held_streams(path: Path | None = None) -> None:
     _published_held = held
 
 
+SLATES_FILE = STATE_DIR / "slates" / "slates.json"
+_published_slates: dict | None = None
+
+
+def publish_slates(path: Path | None = None) -> None:
+    """Write each held channel's slate (pattern_gen.py reads it), from its order's labels, when they change."""
+    global _published_slates
+    slates = {stream_id: slate_from_labels(stream_id, labels) for stream_id, labels in ENGINE.slate_labels().items()}
+    if slates == _published_slates:
+        return
+    target = path or SLATES_FILE
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(target, json.dumps({"slates": slates}, separators=(",", ":"), sort_keys=True))
+    except OSError as exc:
+        print(f"[control] slates not written ({type(exc).__name__})", flush=True)
+        return
+    _published_slates = slates
+
+
 def run_capture() -> None:
     while True:
         time.sleep(CAPTURE_INTERVAL_SECONDS)
         # Lapsed condell leases expire on the same once-a-second tick (croccante#50-1).
         ENGINE.sweep()
         publish_held_streams()
+        publish_slates()
         for _program_id, program in REGISTRY.items():
             capture_tick(program)
 

@@ -8,7 +8,7 @@ A stream that appears gets one LiveKit RTMP Ingress, found by name or created, i
 pinned contract the Alcántara backend mints subscribe tokens for), and one ffmpeg that copies to it:
 
 - the stream Alana publishes, while nginx has an admitted publisher for it;
-- otherwise the relay's test pattern (pattern-gen.sh), so the monitor is active even when there is no source.
+- otherwise the relay's test pattern (pattern_gen.py), so the monitor is active even when there is no source.
 
 A stream that is stopped or expires leaves the set: its ffmpeg stops and its Ingress is released (kept, unfed, and
 reused by name when the stream returns), so a blue/green colour whose lease lapses never deletes the key the other
@@ -139,7 +139,12 @@ def current_source(stream_id: str, programs_dir: Path, pattern_url: str) -> str:
         application = ""
     if application in ("ingest", "live"):
         return f"rtmp://127.0.0.1:1935/{application}/{stream_id}"
-    return pattern_url
+    # The channel's own slate once pattern_gen.py has it running, else the generic one.
+    try:
+        slate = (programs_dir.parent / "slates" / f"{stream_id}.ready").read_text(encoding="utf-8").strip()
+    except OSError:
+        slate = ""
+    return slate if slate.startswith("rtmp://127.0.0.1:1935/pattern/") else pattern_url
 
 
 class Feed:
@@ -196,7 +201,7 @@ class Feed:
         if self.stopped.is_set():
             return
         source = self.source()
-        mode = "relaying" if source != self.pattern_url else "pattern"
+        mode = "pattern" if source == self.pattern_url or source.startswith("rtmp://127.0.0.1:1935/pattern/") else "relaying"
         self.set_state(mode)
         log(f"{self.stream_id}: feeding LiveKit from {mode}")
         environment = dict(os.environ, CROCCANTE_DESTINATION_URL=f"{self.rtmp_base}/{self.key}", LD_PRELOAD=SHIM)

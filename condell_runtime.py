@@ -641,6 +641,16 @@ class StreamEngine:
             stream.legacy, stream.holder, stream.order, stream.expired = True, LEGACY_PRINCIPAL, None, False
             stream.lease_expires = self._clock() + LEGACY_LEASE_SECONDS
 
+    def slate_labels(self) -> dict[str, dict[str, str]]:
+        """The order labels of every stream held by a live order: what each channel's no-source slate says."""
+        with self._lock:
+            self.sweep()
+            return {
+                name: dict(stream.order.labels)
+                for name, stream in sorted(self._streams.items())
+                if stream.order is not None and not stream.expired
+            }
+
     def held_streams(self) -> list[str]:
         """The streams held by a live order or a live /v1/programs claim, sorted: the program monitor's set.
 
