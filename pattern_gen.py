@@ -4,16 +4,24 @@
 Bars, the channel's ident, a reference ring whose gradient arc turns so a frozen picture is obvious, the
 format in its centre, a running clock and, unless the channel turns it off, 1 kHz tone at -20 dBFS.
 
-One encoder per held channel, from its order's labels (slate.py, via $STATE_DIR/slates/slates.json, which
-control-server writes), publishing to the loopback-only nginx application `pattern` as `ch-<stream id>`;
+One slate per held channel, from its order's labels (slate.py, via $STATE_DIR/slates/slates.json, which
+control-server writes), published to the loopback-only nginx application `pattern` as `ch-<stream id>`;
 plus the generic slate on PATTERN_URL for anything else. Consumers (destination supervisors, the LiveKit
 monitor) copy with -c copy, so a channel's encode costs the same whatever its number of destinations.
 
-A channel's slate is "ready" once its encoder has run for READY_SECONDS: $STATE_DIR/slates/<stream id>.ready
-holds its URL until the encoder stops. A consumer uses it when present, else the generic slate.
+A slate is encoded only while something plays it. Croccante is a fan-out: with a healthy source nothing
+plays a slate, and nothing is encoded. A consumer connects to the slate's stream and waits (nginx-rtmp
+holds a player on a stream with no publisher); this process sees the player in nginx's /stat within
+TICK_SECONDS and starts the encoder, and stops it once the stream has had no player for IDLE_SECONDS.
+Until 2026-12-24 every slate was encoded all the time: three encoders used 3.6 of Helix's cores for
+pictures nobody was receiving.
+
+A channel's slate is "ready" once its card is drawn: $STATE_DIR/slates/<stream id>.ready holds its URL.
+A consumer uses it when present, else the generic slate.
 
 The static card is drawn once per slate; per frame only the arc turns and the clock runs. Nothing exits:
-a failed encoder is restarted, a vanished channel's encoder is stopped and its files removed.
+a failed encoder is restarted while it is still played, a vanished channel's encoder is stopped and its
+files removed.
 """
 
 from __future__ import annotations
@@ -25,6 +33,8 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -36,8 +46,9 @@ PATTERN_URL = os.environ.get("PATTERN_URL", "rtmp://127.0.0.1:1935/pattern/main"
 CHANNEL_URL = "rtmp://127.0.0.1:1935/pattern/ch-{stream_id}"
 FONT = os.environ.get("PATTERN_FONT", "/usr/share/fonts/dejavu/DejaVuSans.ttf")
 STREAM_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")  # condell_runtime.STREAM_ID
-READY_SECONDS = 3.0
-TICK_SECONDS = 2.0
+STAT_URL = os.environ.get("PATTERN_STAT_URL", "http://127.0.0.1:8080/stat")
+TICK_SECONDS = 0.5
+IDLE_SECONDS = 10.0   # an encoder outlives its last player by this long, so a reconnecting consumer finds it
 
 WIDTH, HEIGHT = 1920, 1080
 # SMPTE 75% bars, left to right.
@@ -117,17 +128,47 @@ def encoder_command(card: Path, arc: Path, slate: dict, url: str) -> list[str]:
             "-c:a", "aac", "-b:a", "128k", "-f", "flv", url]
 
 
+def players(stat_xml: bytes) -> dict[str, int] | None:
+    """Players per stream of the `pattern` application, from nginx-rtmp's /stat. None when it cannot be read."""
+    try:
+        root = ET.fromstring(stat_xml)
+    except ET.ParseError:
+        return None
+    found: dict[str, int] = {}
+    for application in root.iter("application"):
+        if application.findtext("name") != "pattern":
+            continue
+        for stream in application.iter("stream"):
+            name = stream.findtext("name") or ""
+            found[name] = sum(1 for client in stream.findall("client") if client.find("publishing") is None)
+    return found
+
+
+def read_players() -> dict[str, int] | None:
+    try:
+        with urllib.request.urlopen(STAT_URL, timeout=2) as response:
+            return players(response.read())
+    except (OSError, ValueError):
+        return None
+
+
 class Channel:
-    """One slate encoder: drawn once, restarted when it exits, redrawn when the slate changes."""
+    """One slate: drawn once, redrawn when it changes, encoded only while it is played."""
 
     def __init__(self, key: str, url: str, ready_file: Path | None):
         self.key, self.url, self.ready_file = key, url, ready_file
         self.workdir = SLATES_DIR / f"work-{key}"
         self.slate: dict | None = None
         self.process: subprocess.Popen | None = None
-        self.started = 0.0
+        self.last_played = float("-inf")
 
-    def update(self, slate: dict, arc: Path) -> None:
+    @property
+    def stream(self) -> str:
+        return self.url.rsplit("/", 1)[-1]
+
+    def update(self, slate: dict, arc: Path, played: bool = True, now: float | None = None) -> None:
+        """`played`: something plays this slate now. True when /stat cannot be read, so a slate is never withheld."""
+        now = time.monotonic() if now is None else now
         if slate != self.slate:
             self.stop()
             self.workdir.mkdir(parents=True, exist_ok=True)
@@ -138,20 +179,24 @@ class Channel:
                 return
             self.slate = slate
             log(f"{self.key}: slate drawn")
-        if self.process is not None and self.process.poll() is not None:
-            log(f"{self.key}: encoder exited (rc={self.process.returncode}); restarting")
-            self.process = None
-            self._unready()
-        if self.process is None:
-            environment = dict(os.environ, TZ=str(self.slate["timezone"]))
-            self.process = subprocess.Popen(encoder_command(self.workdir / "card.png", arc, self.slate, self.url),
-                                            env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            self.started = time.monotonic()
-        elif self.ready_file is not None and not self.ready_file.exists() \
-                and time.monotonic() - self.started >= READY_SECONDS:
+        if self.ready_file is not None and not self.ready_file.exists():
             tmp = self.ready_file.with_suffix(".tmp")
             tmp.write_text(self.url + "\n", encoding="utf-8")
             tmp.replace(self.ready_file)
+        if played:
+            self.last_played = now
+        if self.process is not None and self.process.poll() is not None:
+            log(f"{self.key}: encoder exited (rc={self.process.returncode})")
+            self.process = None
+        wanted = now - self.last_played < IDLE_SECONDS
+        if self.process is None and wanted:
+            environment = dict(os.environ, TZ=str(self.slate["timezone"]))
+            self.process = subprocess.Popen(encoder_command(self.workdir / "card.png", arc, self.slate, self.url),
+                                            env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            log(f"{self.key}: encoding (it is being played)")
+        elif self.process is not None and not wanted:
+            self._stop_encoder()
+            log(f"{self.key}: encoder stopped (nothing plays it)")
 
     def _unready(self) -> None:
         if self.ready_file is not None:
@@ -159,6 +204,9 @@ class Channel:
 
     def stop(self) -> None:
         self._unready()
+        self._stop_encoder()
+
+    def _stop_encoder(self) -> None:
         if self.process is not None and self.process.poll() is None:
             self.process.terminate()
             try:
@@ -205,7 +253,12 @@ def main() -> None:
     signal.signal(signal.SIGINT, shutdown)
     log("slates ready")
     while True:
-        generic.update(GENERIC, arc)
+        playing = read_players()
+
+        def played(channel: Channel) -> bool:
+            return playing is None or playing.get(channel.stream, 0) > 0
+
+        generic.update(GENERIC, arc, played(generic))
         wanted = wanted_slates()
         for stream_id in list(channels):
             if stream_id not in wanted:
@@ -216,7 +269,7 @@ def main() -> None:
             if channel is None:
                 channel = channels[stream_id] = Channel(
                     stream_id, CHANNEL_URL.format(stream_id=stream_id), SLATES_DIR / f"{stream_id}.ready")
-            channel.update(slate, arc)
+            channel.update(slate, arc, played(channel))
         time.sleep(TICK_SECONDS)
 
 
