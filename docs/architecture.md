@@ -226,13 +226,20 @@ delivery from reopening a session after a newer Stop.
 
 ## Test pattern
 
-Croccante is active even when there is no source (owner, 2026-12-24). `pattern_gen.py` runs one slate encoder per
+Croccante is active even when there is no source (owner, 2026-12-24). `pattern_gen.py` keeps one slate per
 held channel plus a generic one: SMPTE bars, the channel's ident, a reference ring whose gradient arc turns (so a
 frozen picture is obvious), the format in its centre and a running clock, 1920x1080 at 30 fps, H.264 and AAC with
 1 kHz tone at -20 dBFS unless the channel turns it off. Each publishes to the loopback-only nginx application
 `pattern` (a channel as `ch-<stream id>`, the generic one as `main`). A destination with no source copies its
 channel's slate with `-c copy` once `$STATE_DIR/slates/<stream id>.ready` exists, else the generic one, so a
-channel's encode costs the same whatever its number of destinations. The healthcheck's nginx publisher count
+channel's encode costs the same whatever its number of destinations.
+
+A slate is encoded only while something plays it: Croccante is a fan-out, and with a healthy source it encodes
+nothing. A consumer connects to the slate's stream and waits (nginx-rtmp holds a player on a stream that has no
+publisher); `pattern_gen.py` reads nginx's `/stat` twice a second, starts the encoder for a stream that has a
+player, and stops it once the stream has had none for 10 s. The slate reaches a destination about a second
+later than when every slate was always encoded, which cost 3.6 cores for two channels. If `/stat` cannot be
+read, every slate is encoded. The healthcheck's nginx publisher count
 leaves the `pattern` application out: its publisher is never admitted.
 
 A channel's slate comes from its condell order's labels (opaque to condell v1); `slate.py` is the contract:
