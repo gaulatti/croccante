@@ -210,6 +210,8 @@ def destination_state(program: Program) -> list[dict[str, object]]:
 
     destinations = []
     for index in range(1, count + 1):
+        if not (program.directory / f"dest-{index}.id").exists() and not (program.directory / f"dest-{index}.wrapper.pid").exists():
+            continue  # an empty slot: its destination was removed while the stream ran
         mode = read_text(program.directory / f"dest-{index}.state", "unknown")
         supervisor_healthy = pid_alive(program.directory / f"dest-{index}.wrapper.pid")
         ffmpeg_healthy = pid_alive(program.directory / f"dest-{index}.ffmpeg.pid")
@@ -661,6 +663,19 @@ class ProgramHost:
             if publisher_application:
                 atomic_write(program.publisher_file, publisher_application)
             atomic_write(program.control_dir / "requested.state", "started")
+
+    def update(self, stream_id: str, outputs) -> None:
+        """Change a running stream's targets. Supervisors of unchanged targets, the session and the publisher
+        are left as they are, so the outputs already on air are not interrupted."""
+        program = REGISTRY.get(stream_id)
+        if program is None or not program.condell:
+            raise destination_store.DestinationError("stream_not_running")
+        with program.lock:
+            digest = hashlib.sha256(canonical_json([item.id for item in outputs]).encode("utf-8")).hexdigest()
+            program.destinations.update(destination_store.ResolvedSelection(
+                DestinationSelection("condell", (), digest),
+                tuple(destination_store.ResolvedDestination(item.id, item.url) for item in outputs),
+            ))
 
     def stop(self, stream_id: str) -> None:
         program = REGISTRY.get(stream_id)

@@ -73,6 +73,7 @@ class FakeHost:
         self.states: dict[str, dict[str, tuple[int, str]]] = {}
         self.legacy: dict[str, tuple[int, bool]] = {}
         self.fail_start: Exception | None = None
+        self.fail_update: Exception | None = None
         self.fail_stop: Exception | None = None
         self.fail_drop: Exception | None = None
 
@@ -80,6 +81,12 @@ class FakeHost:
         self.calls.append(("start", stream_id, tuple(item.id for item in outputs), publisher_application))
         if self.fail_start is not None:
             raise self.fail_start
+        self.running[stream_id] = outputs
+
+    def update(self, stream_id, outputs):
+        self.calls.append(("update", stream_id, tuple(item.id for item in outputs)))
+        if self.fail_update is not None:
+            raise self.fail_update
         self.running[stream_id] = outputs
 
     def stop(self, stream_id):

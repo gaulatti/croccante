@@ -474,7 +474,14 @@ class RuleThreeTest(EngineCase):
         self.assertEqual((status.generation, self.audit[-1]["reason"]), (2, "updated"))
         self.assertEqual([call[0] for call in self.host.calls], ["start"])
         self.engine.apply(CONTROLLER, order(3, outputs=(Target("sink", "rtmp://sink.example/other", "k"),)))
-        self.assertEqual(self.host.calls[-1], ("start", STREAM, ("sink",), None))
+        # A changed output list on a running stream is an update: unchanged outputs are not restarted.
+        self.assertEqual(self.host.calls[-1], ("update", STREAM, ("sink",)))
+        self.assertEqual([call[0] for call in self.host.calls], ["start", "update"])
+        # If the update fails, the stream is restarted whole, and the refusal is audited key-free.
+        self.host.fail_update = RuntimeError("rtmp://sink.example/secret-key")
+        self.engine.apply(CONTROLLER, order(4, outputs=(Target("sink", "rtmp://sink.example/third", "k"),)))
+        self.assertEqual([call[0] for call in self.host.calls][-2:], ["update", "start"])
+        self.assertNotIn("secret-key", str(self.audit))
         self.assertEqual(self.engine.stop(CONTROLLER, STREAM, 0).state, wire.STATE_UNSPECIFIED)
 
 

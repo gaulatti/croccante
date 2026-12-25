@@ -327,6 +327,90 @@ class RuntimeLifecycleTest(unittest.TestCase):
         self.assertEqual((self.root / "dest.count").read_text().strip(), "0")
         self.assertEqual(list(self.root.glob("dest-*")), [])
 
+    def test_update_leaves_unchanged_destinations_running(self) -> None:
+        # Unit: real short-lived shell supervisors in a temporary directory; no network.
+        runtime = DestinationRuntime("program-a", self.root, self.supervisor("trap 'exit 0' TERM INT\nwhile true; do sleep 1; done"))
+        (self.root / "metrics").mkdir()
+        one, two, three = "rtmp://one.example/live/k1", "rtmp://two.example/live/k2", "rtmp://three.example/live/k3"
+        with patch.object(destination_runtime.time, "sleep"):
+            runtime.activate(plan(one))
+            first = runtime.slots[1][1]
+            try:
+                # Adding a destination starts only the new one.
+                runtime.update(plan(one, two))
+                self.assertIs(runtime.slots[1][1], first)
+                self.assertIsNone(first.poll())
+                self.assertEqual(runtime.public_ids(), ["d0", "d1"])
+                self.assertEqual((self.root / "dest.count").read_text().strip(), "2")
+                self.assertEqual((self.root / "dest-2.id").read_text().strip(), "d1")
+                second = runtime.slots[2][1]
+
+                # Removing the first leaves the second alone, in its slot, and empties slot 1.
+                (self.root / "metrics" / "dest-1.attempt.total").write_text("7\n")
+                only_second = destination_store.ResolvedSelection(
+                    plan(one, two).selection, (destination_store.ResolvedDestination("d1", two),)
+                )
+                runtime.update(only_second)
+                self.assertIsNotNone(first.poll())
+                self.assertIs(runtime.slots[2][1], second)
+                self.assertIsNone(second.poll())
+                self.assertEqual(runtime.public_ids(), ["d1"])
+                self.assertEqual((self.root / "dest.count").read_text().strip(), "2")
+                self.assertEqual(list(self.root.glob("dest-1.*")), [])
+                self.assertEqual(list((self.root / "metrics").glob("dest-1.*")), [])
+
+                # A new destination takes the lowest free slot; a changed URL restarts only that one.
+                both = destination_store.ResolvedSelection(
+                    plan(one, two).selection,
+                    (destination_store.ResolvedDestination("d1", two), destination_store.ResolvedDestination("d9", three)),
+                )
+                runtime.update(both)
+                self.assertIs(runtime.slots[2][1], second)
+                self.assertEqual((self.root / "dest-1.id").read_text().strip(), "d9")
+                third = runtime.slots[1][1]
+                rekeyed = destination_store.ResolvedSelection(
+                    both.selection,
+                    (destination_store.ResolvedDestination("d1", two + "x"), destination_store.ResolvedDestination("d9", three)),
+                )
+                runtime.update(rekeyed)
+                self.assertIs(runtime.slots[1][1], third)
+                self.assertIsNot(runtime.slots[2][1], second)
+                self.assertIsNotNone(second.poll())
+                self.assertEqual(reason_of(runtime.update, plan(one, one)), "duplicate_resolved_destination")
+            finally:
+                runtime.deactivate()
+        self.assertEqual(runtime.slots, {})
+
+    def test_update_keeps_the_running_destinations_when_a_new_one_fails_to_start(self) -> None:
+        # The supervisor of slot 2 exits at once; the real 0.5 s start check sees it.
+        runtime = DestinationRuntime(
+            "program-a", self.root,
+            self.supervisor("[ \"$2\" = 2 ] && exit 1\ntrap 'exit 0' TERM INT\nwhile true; do sleep 1; done"),
+        )
+        with patch.object(destination_runtime.time, "sleep"):
+            runtime.activate(plan("rtmp://one.example/live/k1"))
+        first = runtime.slots[1][1]
+        try:
+            self.assertEqual(
+                reason_of(runtime.update, plan("rtmp://one.example/live/k1", "rtmp://two.example/live/k2")),
+                "supervisor_start_failed",
+            )
+            self.assertIsNone(first.poll())
+            self.assertEqual(runtime.public_ids(), ["d0"])
+            self.assertEqual((self.root / "dest.count").read_text().strip(), "1")
+            self.assertEqual(list(self.root.glob("dest-2.*")), [])
+        finally:
+            runtime.deactivate()
+
+    def test_update_of_an_idle_runtime_starts_it(self) -> None:
+        runtime = DestinationRuntime("program-a", self.root, self.supervisor("trap 'exit 0' TERM INT\nwhile true; do sleep 1; done"))
+        with patch.object(destination_runtime.time, "sleep"):
+            runtime.update(plan("rtmp://one.example/live/k1"))
+        try:
+            self.assertEqual(runtime.public_ids(), ["d0"])
+        finally:
+            runtime.deactivate()
+
     def test_unreapable_supervisors_are_killed_after_the_grace_period(self) -> None:
         stubborn, finished = FakeProcess(exits_on_terminate=False), FakeProcess(polled=0)
         runtime = DestinationRuntime("program-a", self.root)

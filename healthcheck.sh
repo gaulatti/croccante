@@ -33,6 +33,11 @@ check_program() {
 
     i=1
     while [ "$i" -le "$COUNT" ]; do
+        # An empty slot: its destination was removed while the stream ran.
+        if [ ! -f "$PROGRAM_DIR/dest-$i.id" ] && [ ! -f "$PROGRAM_DIR/dest-$i.wrapper.pid" ]; then
+            i=$((i + 1))
+            continue
+        fi
         pid_alive "$PROGRAM_DIR/dest-$i.wrapper.pid" || { echo "$STREAM_ID: supervisor $i is dead"; return 1; }
 
         state=$(cat "$PROGRAM_DIR/dest-$i.state" 2>/dev/null || echo unknown)

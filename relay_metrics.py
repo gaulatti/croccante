@@ -165,6 +165,8 @@ def _program_reading(directory: Path) -> dict[str, object]:
     count = _read_nonnegative_int(directory / "dest.count")
     slots = []
     for index in range(1, count + 1):
+        if not (directory / f"dest-{index}.id").exists() and (directory / "control" / "condell").exists():
+            continue  # an empty slot: its destination was removed while the stream ran
         slots.append(
             {
                 "slot": _slot_label(index),

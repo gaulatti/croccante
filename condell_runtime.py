@@ -115,6 +115,9 @@ class Host(Protocol):
     def start(self, stream_id: str, outputs: tuple[ResolvedOutput, ...], publisher_application: str | None) -> None:
         """Replace whatever runs for the stream with one supervisor per output, keyed (streamId, targetId)."""
 
+    def update(self, stream_id: str, outputs: tuple[ResolvedOutput, ...]) -> None:
+        """Change the outputs of a running stream. An output whose id and URL are unchanged is not interrupted."""
+
     def stop(self, stream_id: str) -> None:
         """Stop every supervisor of the stream. A connected publisher is left alone."""
 
@@ -468,14 +471,28 @@ class StreamEngine:
                     raise self._refuse(error, "apply", **context) from None
             created = current is None
             outputs, failures = self._resolve(order)
-            if created or outputs != stream.running:
+            if created or not stream.running or not outputs:
                 failures.update(self._start(stream, outputs))
+            elif outputs != stream.running:
+                # A destination was added, removed or re-keyed on a running stream: the others keep running.
+                failures.update(self._change(stream, outputs))
             stream.order, stream.holder, stream.legacy, stream.expired = order, principal, False, False
             stream.lease_expires = self._clock() + order.lease_seconds
             stream.failed_outputs = failures
             reason = "takeover" if takeover else "created" if created else "updated"
             self._audit("apply", True, reason=reason, **context)
             return self._status(stream), created
+
+    def _change(self, stream: _Stream, outputs: tuple[ResolvedOutput, ...]) -> dict[str, str]:
+        try:
+            self._host.update(stream.stream_id, outputs)
+        except Exception as exc:  # noqa: BLE001 - reported key-free; the stream is restarted whole instead
+            self._audit_sink({"action": "update", "decision": "refused",
+                              "reason": safe_reason(exc, "supervisor_start_failed"),
+                              "stream_id": stream.stream_id, "error": type(exc).__name__})
+            return self._start(stream, outputs)
+        stream.running = outputs
+        return {}
 
     def _start(self, stream: _Stream, outputs: tuple[ResolvedOutput, ...]) -> dict[str, str]:
         stream.running = ()
