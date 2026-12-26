@@ -152,6 +152,55 @@ def read_players() -> dict[str, int] | None:
         return None
 
 
+MEDIA_MAX_BYTES = 50 * 1024 * 1024
+MEDIA_RETRY_SECONDS = 60.0
+
+
+def fetch_media(url: str, out: Path) -> bool:
+    """The channel's standby card, downloaded whole or not at all. Never follows the address anywhere but https."""
+    tmp = out.with_suffix(".tmp")
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "croccante-slate"})
+        with urllib.request.urlopen(request, timeout=10) as response, tmp.open("wb") as handle:
+            if not response.geturl().startswith("https://"):
+                return False
+            size = 0
+            while chunk := response.read(1 << 16):
+                size += len(chunk)
+                if size > MEDIA_MAX_BYTES:
+                    return False
+                handle.write(chunk)
+        if size == 0:
+            return False
+        tmp.replace(out)
+        return True
+    except (OSError, ValueError):
+        return False
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def is_still(path: Path) -> bool:
+    with path.open("rb") as handle:
+        head = handle.read(8)
+    return head.startswith(b"\x89PNG") or head.startswith(b"\xff\xd8")
+
+
+def media_command(media: Path, url: str) -> list[str]:
+    """The standby card as the slate: a still held, or a video looped, fitted to 1080p30, silent. Same encode as the bars."""
+    source = (["-re", "-loop", "1", "-framerate", "30", "-i", str(media)] if is_still(media)
+              else ["-re", "-stream_loop", "-1", "-i", str(media)])
+    video = (f"[0:v]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,"
+             f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p[v]")
+    return ["ffmpeg", "-hide_banner", "-loglevel", "error", "-filter_complex_threads", "2",
+            *source, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+            "-filter_complex", video, "-map", "[v]", "-map", "1:a",
+            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "high", "-bf", "0",
+            "-threads", "2", "-r", "30", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
+            "-b:v", "2500k", "-maxrate", "2500k", "-bufsize", "5000k",
+            "-c:a", "aac", "-b:a", "128k", "-f", "flv", url]
+
+
 class Channel:
     """One slate: drawn once, redrawn when it changes, encoded only while it is played."""
 
@@ -161,6 +210,8 @@ class Channel:
         self.slate: dict | None = None
         self.process: subprocess.Popen | None = None
         self.last_played = float("-inf")
+        self.media: Path | None = None          # the standby card, when the slate names one and it was fetched
+        self.media_tried = float("-inf")
 
     @property
     def stream(self) -> str:
@@ -178,7 +229,18 @@ class Channel:
                 log(f"{self.key}: could not draw the slate; retrying")
                 return
             self.slate = slate
+            self.media, self.media_tried = None, float("-inf")
             log(f"{self.key}: slate drawn")
+        # The standby card replaces the bars. Until it is fetched the bars run; a failed fetch is retried.
+        if self.slate.get("image") and self.media is None and now - self.media_tried >= MEDIA_RETRY_SECONDS:
+            self.media_tried = now
+            target = self.workdir / "media.bin"
+            if fetch_media(str(self.slate["image"]), target):
+                self.media = target
+                self._stop_encoder()
+                log(f"{self.key}: standby card fetched")
+            else:
+                log(f"{self.key}: standby card not fetched; bars until it is")
         if self.ready_file is not None and not self.ready_file.exists():
             tmp = self.ready_file.with_suffix(".tmp")
             tmp.write_text(self.url + "\n", encoding="utf-8")
@@ -191,7 +253,9 @@ class Channel:
         wanted = now - self.last_played < IDLE_SECONDS
         if self.process is None and wanted:
             environment = dict(os.environ, TZ=str(self.slate["timezone"]))
-            self.process = subprocess.Popen(encoder_command(self.workdir / "card.png", arc, self.slate, self.url),
+            command = (media_command(self.media, self.url) if self.media is not None
+                       else encoder_command(self.workdir / "card.png", arc, self.slate, self.url))
+            self.process = subprocess.Popen(command,
                                             env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             log(f"{self.key}: encoding (it is being played)")
         elif self.process is not None and not wanted:

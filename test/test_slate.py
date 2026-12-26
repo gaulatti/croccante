@@ -20,14 +20,14 @@ class SlateTests(unittest.TestCase):
     def test_defaults_come_from_the_stream_id(self):
         slate = slate_from_labels("fifthbell", {}, self.zones)
         self.assertEqual(slate, {"title": "FIFTHBELL", "subtitle": DEFAULT_SUBTITLE, "location": "",
-                                 "timezone": DEFAULT_TIMEZONE, "tone": True})
+                                 "timezone": DEFAULT_TIMEZONE, "tone": True, "image": ""})
 
     def test_labels_set_every_line(self):
         slate = slate_from_labels("modoitaliano.tv", {
             "slate.title": "ModoItaliano.tv", "slate.subtitle": "Operations Center", "slate.location": "New York",
             "slate.timezone": "Europe/Rome", "slate.tone": "off"}, self.zones)
         self.assertEqual(slate, {"title": "MODOITALIANO.TV", "subtitle": "OPERATIONS CENTER", "location": "NEW YORK",
-                                 "timezone": "Europe/Rome", "tone": False})
+                                 "timezone": "Europe/Rome", "tone": False, "image": ""})
 
     def test_text_is_cleaned_and_cut(self):
         slate = slate_from_labels("x", {"slate.title": "a\x00b\n  c " + "z" * 80}, self.zones)
@@ -48,7 +48,7 @@ class SlateEncoderTests(unittest.TestCase):
         """Uncapped, three slates starved the relays under the pod's CPU limit (2026-12-24)."""
         import pattern_gen
 
-        command = pattern_gen.encoder_command(Path("card.png"), Path("arc.png"), {"tone": False}, "rtmp://x/y")
+        command = pattern_gen.encoder_command(Path("card.png"), Path("arc.png"), {"tone": False, "image": ""}, "rtmp://x/y")
         self.assertEqual(command[command.index("-threads") + 1], "2")
         self.assertEqual(command[command.index("-filter_complex_threads") + 1], "2")
         self.assertLess(command.index("-filter_complex_threads"), command.index("-i"))
@@ -83,7 +83,7 @@ class SlateOnDemandTests(unittest.TestCase):
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
-        self.slate = {"title": "A", "subtitle": "", "location": "", "timezone": "UTC", "tone": True}
+        self.slate = {"title": "A", "subtitle": "", "location": "", "timezone": "UTC", "tone": True, "image": ""}
         self.ready = Path(self.tmp.name) / "a.ready"
         self.channel = pattern_gen.Channel("a", "rtmp://127.0.0.1:1935/pattern/ch-a", self.ready)
 
@@ -134,3 +134,34 @@ class SlateOnDemandTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StandbyCardTest(unittest.TestCase):
+    """Owner, 2026-12-25: with no source Croccante shows the channel's standby card, not bars."""
+
+    def test_the_image_label_is_an_https_address_or_nothing(self):
+        from slate import slate_from_labels
+        card = "https://cdn.example/assets/standby.webm"
+        self.assertEqual(slate_from_labels("tv", {"slate.image": card})["image"], card)
+        for bad in ("http://cdn.example/a.webm", "file:///etc/passwd", "https://cdn.example/a b.webm", "https://x/" + "a" * 500, ""):
+            self.assertEqual(slate_from_labels("tv", {"slate.image": bad})["image"], "", bad)
+        self.assertEqual(slate_from_labels("tv", {})["image"], "")
+
+    def test_a_video_card_loops_and_a_still_is_held_both_silent(self):
+        import sys
+        import tempfile
+        from pathlib import Path
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        import pattern_gen
+        with tempfile.TemporaryDirectory() as folder:
+            video, still = Path(folder) / "a.bin", Path(folder) / "b.bin"
+            video.write_bytes(b"\x1a\x45\xdf\xa3webm")
+            still.write_bytes(b"\x89PNG\r\n\x1a\n")
+            looped = pattern_gen.media_command(video, "rtmp://x/y")
+            held = pattern_gen.media_command(still, "rtmp://x/y")
+        self.assertIn("-stream_loop", looped)
+        self.assertNotIn("-stream_loop", held)
+        self.assertIn("-loop", held)
+        for command in (looped, held):
+            self.assertIn("anullsrc=r=48000:cl=stereo", command)
+            self.assertEqual(command[-1], "rtmp://x/y")
