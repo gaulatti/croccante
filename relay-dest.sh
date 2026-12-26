@@ -66,6 +66,15 @@ set_state() {
     fi
 }
 
+# End the running ffmpeg now. One TERM is not enough: an ffmpeg blocked reading a source that has gone quiet
+# ignores a single signal until its socket timeout, which left the destination with no picture for 20 s when the
+# publisher was replaced (modoitaliano.tv, 2026-12-25). It gets one second to leave, then it is killed.
+stop_relay() {
+    kill "$ff" 2>/dev/null
+    sleep 1
+    kill -KILL "$ff" 2>/dev/null
+}
+
 # On container stop, take the child with us rather than orphaning it.
 cleanup() {
     if [ -f "$FFMPEG_PID_FILE" ]; then
@@ -164,14 +173,14 @@ while true; do
             alive=$((alive + 1))
             [ "$alive" -eq "${RELAY_ERROR_CLEAR_SECONDS:-10}" ] && rm -f "$ERROR_FILE"
             if ! session_started; then
-                kill "$ff" 2>/dev/null
+                stop_relay
                 break
             elif [ "$MODE" = filler ] || [ "$MODE" = pattern ]; then
-                [ -f "$PUBLISHER_FILE" ] && { kill "$ff" 2>/dev/null; break; }
+                [ -f "$PUBLISHER_FILE" ] && { stop_relay; break; }
                 # The channel's own slate became ready (or went away) under the generic one: switch to it.
-                [ "$MODE" = pattern ] && [ "$(slate_url)" != "$SRC" ] && { kill "$ff" 2>/dev/null; break; }
+                [ "$MODE" = pattern ] && [ "$(slate_url)" != "$SRC" ] && { stop_relay; break; }
             else
-                [ -f "$PUBLISHER_FILE" ] || { kill "$ff" 2>/dev/null; break; }
+                [ -f "$PUBLISHER_FILE" ] || { stop_relay; break; }
             fi
             sleep 1
         done
