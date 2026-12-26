@@ -343,7 +343,10 @@ class StreamEngine:
     def sweep(self) -> None:
         """Expire every lapsed lease: status expired, claim released, supervisors stopped.
 
-        A connected publisher is not cut; it keeps flowing into the ingest until it leaves.
+        A connected publisher is cut too. A lease lapses when the orders stop coming, and after a promotion
+        that is the old copy: the orders now reach the new one, while the renderer stays connected here until
+        this copy is removed two minutes later. Viewers then sat on the new copy's slate for over a minute
+        (2026-12-26 02:00 UTC). Cut, the renderer reconnects through the service to the copy that holds the order.
         """
         with self._lock:
             now = self._clock()
@@ -356,6 +359,12 @@ class StreamEngine:
                 self._stop_host(stream.stream_id)
                 self._audit("expire", True, principal=stream.holder, stream_id=stream.stream_id,
                             generation=stream.order.generation, reason="lease-expired")
+                if stream.publisher is not None:
+                    try:
+                        self._host.drop_publisher(stream.stream_id, stream.publisher.application)
+                    except Exception as exc:  # noqa: BLE001 - the publisher may already be gone
+                        self._audit("drop-publisher", False, stream_id=stream.stream_id,
+                                    reason=safe_reason(exc, "drop_failed"))
 
     def _stop_host(self, stream_id: str) -> None:
         try:

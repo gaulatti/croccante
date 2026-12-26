@@ -340,7 +340,7 @@ class DistributeRoleTest(EngineCase):
 
 
 class LeaseTest(EngineCase):
-    """#50-1: lease expiry reports expired, releases the claim and stops supervisors; publishers stay."""
+    """#50-1: lease expiry reports expired, releases the claim, stops supervisors and cuts the publisher."""
 
     def test_expiry_reports_expired_releases_the_claim_and_stops_supervisors(self) -> None:
         self.engine.apply(CONTROLLER, order())
@@ -357,16 +357,17 @@ class LeaseTest(EngineCase):
         self.assertTrue(created)
         self.assertEqual(status.holder_principal_id, "principal-other")
 
-    def test_a_connected_publisher_with_a_valid_key_is_not_cut_by_expiry(self) -> None:
+    def test_expiry_cuts_the_publisher_so_it_reconnects_to_the_copy_that_holds_the_order(self) -> None:
+        """After a promotion the old copy's lease lapses while the renderer is still connected to it."""
         self.engine.apply(CONTROLLER, order())
         self.assertTrue(self.engine.publish(STREAM, PUBLISHING_CONTROLLER, "ingest", "7"))
         self.clock.advance(120)
         self.engine.sweep()
         status = self.engine.get(CONTROLLER, STREAM)
         self.assertEqual(status.state, wire.EXPIRED)
-        self.assertTrue(status.input_connected)
-        self.assertNotIn("drop", [call[0] for call in self.host.calls])
-        self.assertEqual(self.host.calls[-1], ("stop", STREAM))
+        self.assertEqual(self.host.calls[-2:], [("stop", STREAM), ("drop", STREAM, "ingest")])
+        self.engine.sweep()
+        self.assertEqual([call[0] for call in self.host.calls].count("drop"), 1)
         # The holder re-applies: the stream is created again with the publisher already flowing.
         status, created = self.engine.apply(CONTROLLER, order())
         self.assertTrue(created)

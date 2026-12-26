@@ -56,8 +56,10 @@ DESTINATION_SHIM="/usr/local/lib/croccante-destination-shim.so"
 
 RW_TIMEOUT="${RELAY_RW_TIMEOUT:-10000000}"
 BACKOFF_MAX="${RELAY_BACKOFF_MAX:-30}"
+QUICK_RETRIES="${RELAY_QUICK_RETRIES:-30}"
 
 backoff=1
+fails=0
 
 set_state() {
     atomic_write "$STATE_FILE" "$1"
@@ -173,6 +175,7 @@ while true; do
         log "relay ended after ${elapsed}s (rc=$rc); reconnecting"
         metric_inc "dest-$IDX.result-interrupted.total"
         backoff=1
+        fails=0
     else
         log "relay failed after ${elapsed}s (rc=$rc); retrying in ${backoff}s"
         # The reason condell reports as the target's lastError. It names the exit, never the URL or key.
@@ -186,7 +189,14 @@ while true; do
             sleep 1
             slept=$((slept + 1))
         done
+        # The first two minutes of failures are retried every two seconds at most. After a promotion the
+        # destination refuses this copy until the old one lets go, and with the wait doubling to 16 s the
+        # stream sat on Copacabana's standby for 18 s after it was free (2026-12-26 02:00 UTC).
+        fails=$((fails + 1))
         backoff=$(( backoff * 2 ))
+        if [ "$fails" -le "$QUICK_RETRIES" ]; then
+            [ "$backoff" -gt 2 ] && backoff=2
+        fi
         [ "$backoff" -gt "$BACKOFF_MAX" ] && backoff="$BACKOFF_MAX"
     fi
 done
