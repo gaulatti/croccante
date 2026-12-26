@@ -10,20 +10,20 @@
 # from private process state only when ffmpeg opens its outbound connection.
 # Nothing here reads or writes another program's files.
 #
-# Lifecycle:
-#   idle      — explicitly stopped; nothing is pushed
-#   relaying  — publisher live; ffmpeg copies the stream to this destination
-#   filler    — session open but publisher gone; the pre-encoded filler asset
-#               is looped to this destination so the outbound leg never starves
-#   pattern   — session open with no source and no prepared filler (before the
-#               first publisher, or a condell stream, which has no filler): the
-#               relay's test pattern (pattern_gen.py) is copied to this
-#               destination. Owner, 2026-12-24: Croccante is active even when
-#               there is no source.
-#   backoff   — the last relay attempt failed; waiting before retrying
+# The supervisor copies the stream's bus feed (source_bus.py) to its destination for as long as the session is
+# started, and nothing else. It never chooses a source: the publisher leaving, coming back or being replaced,
+# and the slate changing, all happen inside the bus feed, so this connection stays open through them (owner,
+# 2026-12-25: a destination must never see a reconnect because something changed upstream).
 #
-# The loop never exits. A publisher gap, a dead network, or a rejecting
-# destination all resolve themselves once conditions recover, with no restart.
+# State, as the control server and the metrics report it:
+#   idle      — explicitly stopped; nothing is pushed
+#   relaying  — the feed carries the publisher
+#   filler    — the feed carries the prepared filler (publisher seen, then gone)
+#   pattern   — the feed carries the channel's slate (no source)
+#   backoff   — the last attempt to reach the destination failed; waiting before retrying
+# relaying, filler and pattern are the bus's own word ($PROGRAM_DIR/bus.mode), mirrored here.
+#
+# The loop never exits. A dead network or a rejecting destination resolve themselves once conditions recover.
 
 set -u
 
@@ -66,13 +66,32 @@ set_state() {
     fi
 }
 
-# End the running ffmpeg now. One TERM is not enough: an ffmpeg blocked reading a source that has gone quiet
-# ignores a single signal until its socket timeout, which left the destination with no picture for 20 s when the
-# publisher was replaced (modoitaliano.tv, 2026-12-25). It gets one second to leave, then it is killed.
+# End the running ffmpeg now. One TERM is not enough: an ffmpeg blocked reading a quiet source ignores a single
+# signal until its socket timeout. It gets one second to leave, then it is killed.
 stop_relay() {
     kill "$ff" 2>/dev/null
     sleep 1
     kill -KILL "$ff" 2>/dev/null
+}
+
+# What the bus feed carries now; pattern until the bus has said.
+bus_mode() {
+    _mode=$(cat "$PROGRAM_DIR/bus.mode" 2>/dev/null)
+    case "$_mode" in relaying|filler|pattern) printf '%s\n' "$_mode" ;; *) printf 'pattern\n' ;; esac
+}
+
+# Mirror the bus's source into this destination's state, counting each time it turns to filler or pattern.
+mirror_mode() {
+    _now=$(bus_mode)
+    [ "$_now" = "${MODE:-}" ] && return
+    MODE="$_now"
+    set_state "$MODE"
+    if [ "$MODE" = filler ]; then
+        metric_inc "dest-$IDX.filler-activation.total"
+    elif [ "$MODE" = pattern ]; then
+        metric_inc "dest-$IDX.pattern-activation.total"
+    fi
+    log "feed is on $MODE; destination id: $DEST_ID"
 }
 
 # On container stop, take the child with us rather than orphaning it.
@@ -91,80 +110,31 @@ log "supervisor up, destination id: $DEST_ID"
 set_state idle
 
 while true; do
-    # The publisher marker holds the application the publisher was admitted on
-    # (ingest, or the one-release live alias). The stream name is the program.
-    APPLICATION=""
-    if [ -f "$PUBLISHER_FILE" ]; then
-        APPLICATION=$(cat "$PUBLISHER_FILE" 2>/dev/null)
-    fi
-
     if ! session_started; then
         set_state idle
+        MODE=""
         sleep 1
         continue
     fi
 
-    if [ -n "${APPLICATION:-}" ]; then
-        MODE=relaying
-        SRC="rtmp://127.0.0.1:1935/$APPLICATION/$STREAM_ID"
-        log "relaying source to destination id: $DEST_ID"
-    elif [ -f "$PUBLISHER_SEEN_FILE" ] && SRC=$(active_filler_file); then
-        MODE=filler
-        log "publisher gone; filling destination id: $DEST_ID"
-    else
-        MODE=pattern
-        SRC=$(slate_url)
-        log "no source; sending the test pattern to destination id: $DEST_ID"
-    fi
-    set_state "$MODE"
+    MODE=""
+    mirror_mode
     metric_inc "dest-$IDX.attempt.total"
-    if [ "$MODE" = filler ]; then
-        metric_inc "dest-$IDX.filler-activation.total"
-    elif [ "$MODE" = pattern ]; then
-        metric_inc "dest-$IDX.pattern-activation.total"
-    fi
-
     started=$(date +%s)
 
-    # -c copy: no transcoding on the fan-out path.
-    # -rw_timeout: bounds a stalled socket. (-stimeout is RTSP-only and was
-    # removed in ffmpeg 6; using it here made the relay fail to start at all.)
-    # Both modes are -c copy. Filler was encoded once by filler_store.py at the
-    # configured broadcast profile, so no encoder runs per destination and a
-    # destination sees identical parameters across live/filler transitions.
-    if [ "$MODE" = filler ]; then
-        # -re paces the file at realtime; without it ffmpeg would blast the
-        # whole loop at the destination as fast as the socket accepts it.
-        # +genpts keeps timestamps monotonic across loop wraps.
-        CROCCANTE_DESTINATION_URL="$DST" LD_PRELOAD="$DESTINATION_SHIM" \
-        ffmpeg -hide_banner -loglevel quiet \
-            -re -stream_loop -1 -fflags +genpts \
-            -i "$SRC" \
-            -c copy \
-            -rw_timeout "$RW_TIMEOUT" \
-            -f "$OUTPUT_FORMAT" "$OUTPUT_PLACEHOLDER" &
-    else
-        CROCCANTE_DESTINATION_URL="$DST" LD_PRELOAD="$DESTINATION_SHIM" \
-        ffmpeg -hide_banner -loglevel quiet \
-            -rw_timeout "$RW_TIMEOUT" \
-            -i "$SRC" \
-            -c copy \
-            -rw_timeout "$RW_TIMEOUT" \
-            -f "$OUTPUT_FORMAT" "$OUTPUT_PLACEHOLDER" &
-    fi
+    # -c copy: no transcoding on the fan-out path. -rw_timeout bounds a stalled socket on both sides.
+    CROCCANTE_DESTINATION_URL="$DST" LD_PRELOAD="$DESTINATION_SHIM" \
+    ffmpeg -hide_banner -loglevel quiet \
+        -rw_timeout "$RW_TIMEOUT" \
+        -i "$(bus_url)" \
+        -c copy \
+        -rw_timeout "$RW_TIMEOUT" \
+        -f "$OUTPUT_FORMAT" "$OUTPUT_PLACEHOLDER" &
     ff=$!
     atomic_write "$FFMPEG_PID_FILE" "$ff"
 
-    # Tear the relay down promptly when the publisher goes away.
-    #
-    # This cannot be left to relay-stop.sh: the nginx hooks run as the nginx
-    # worker user and ffmpeg runs as root, so the hook has no permission to
-    # signal it. Nor should it be left to -rw_timeout, which would take the
-    # full timeout to notice. The supervisor owns its own child, so it does
-    # the teardown itself.
-    # Tear the current mode down as soon as the world changes under it: in
-    # relaying that means the publisher vanished, in filler it means the
-    # publisher came back and we must stop pushing black frames over them.
+    # The supervisor owns its child: it ends it when the session stops (the nginx hooks run as another user and
+    # cannot), and meanwhile reports what the feed carries.
     (
         # An output that has stayed up for RELAY_ERROR_CLEAR_SECONDS has recovered: its last error no longer
         # describes it, so the condell status stops reporting it.
@@ -175,13 +145,8 @@ while true; do
             if ! session_started; then
                 stop_relay
                 break
-            elif [ "$MODE" = filler ] || [ "$MODE" = pattern ]; then
-                [ -f "$PUBLISHER_FILE" ] && { stop_relay; break; }
-                # The channel's own slate became ready (or went away) under the generic one: switch to it.
-                [ "$MODE" = pattern ] && [ "$(slate_url)" != "$SRC" ] && { stop_relay; break; }
-            else
-                [ -f "$PUBLISHER_FILE" ] || { stop_relay; break; }
             fi
+            mirror_mode
             sleep 1
         done
     ) &
@@ -199,22 +164,6 @@ while true; do
         log "session stopped; destination idle"
         metric_inc "dest-$IDX.result-transition.total"
         set_state idle
-        backoff=1
-        continue
-    fi
-
-    if [ "$MODE" = relaying ] && [ ! -f "$PUBLISHER_FILE" ]; then
-        # Expected: the publisher dropped. The next iteration picks up filler.
-        log "live relay ended after ${elapsed}s; switching to filler"
-        metric_inc "dest-$IDX.result-transition.total"
-        backoff=1
-        continue
-    fi
-
-    if { [ "$MODE" = filler ] || [ "$MODE" = pattern ]; } && [ -f "$PUBLISHER_FILE" ]; then
-        # Expected: the publisher returned.
-        log "$MODE ended after ${elapsed}s; switching to live"
-        metric_inc "dest-$IDX.result-transition.total"
         backoff=1
         continue
     fi
