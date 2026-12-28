@@ -90,7 +90,8 @@ inside 30000–32767 and below the ephemeral range.
 | `ExternalSecret/croccante-control-token` | `k8s/croccante/control-token` into Secret `croccante-control-token`, mounted read-only at `/etc/croccante/secrets/croccante-control-token`, named by `CONTROL_TOKEN_FILE`. Not `/run/secrets`: CRI-O on Helix mounts its own empty `/run/secrets` (Fedora's containers `mounts.conf`), which hides anything mounted there. |
 | `ExternalSecret/croccante-handover-token` | `k8s/croccante/handover-token` into Secret `croccante-handover-token`, mounted read-only at `/etc/croccante/secrets/croccante-handover-token`, named by `HANDOVER_TOKEN_FILE`. |
 | `PersistentVolumeClaim/croccante-fillers` | local-path, 5Gi, mounted read-only into both colours. |
-| Ephemeral claims | `state` (1Gi) and `as-aired` (10Gi) per pod. They are removed with the pod. |
+| `PersistentVolumeClaim/croccante-as-aired` | local-path, 60Gi, mounted read-write into both colours at `/var/lib/croccante/as-aired`. It is ReadWriteOnce, which binds it to one node, not to one pod; Helix is a single node, so both colours mount it during a promotion. Recordings survive a deploy (croccante#68). |
+| Ephemeral claim | `state` (1Gi) per pod. It is removed with the pod. |
 
 Every ExternalSecret reads the `aws-sm` ClusterSecretStore with
 `data[].remoteRef.key` (plain strings, not JSON). No secret value is in git. The
@@ -101,14 +102,14 @@ annotate it to force a sync), then restart the pods.
 The egress policy admits plain RTMP only to Copacabana. Any other destination
 must use RTMPS on 443, or the policy has to be widened.
 
-Quota: two colours up use 1 CPU and 2Gi of requests, and 5 PVCs. That is within
+Quota: two colours up use 1 CPU and 2Gi of requests, and 4 PVCs. That is within
 `requests.cpu 4`, `requests.memory 8Gi` and 10 PVCs. Each container limit is
 2 CPU and 2Gi. `test/test_k8s_rollout_contract.py` checks these numbers and the
 chain contract above.
 
-Once a colour is scaled down, its `state` and `as-aired` are gone with its pod.
-Copy as-aired off the pod before retiring it if it must persist. That copy-off is
-an owner decision.
+Once a colour is scaled down, its `state` is gone with its pod. `as-aired` is the
+shared persistent claim: what a colour recorded stays, and the new colour lists
+and serves it (see "Recording a stream on request").
 
 ### Before the first deploy (owner steps)
 
@@ -163,7 +164,7 @@ kubectl argo rollouts abort croccante -n croccante
 Undo returns to the previous ReplicaSet. The previous colour is kept for
 `scaleDownDelaySeconds` (120 s) after promotion. Undo inside that window is a
 switch back. Undo after it scales the previous ReplicaSet up again, as a fresh
-pod with empty `state` and `as-aired`.
+pod with empty `state`; it mounts the same `as-aired` claim.
 
 ```bash
 kubectl argo rollouts undo croccante -n croccante
@@ -479,7 +480,7 @@ Outcomes are counted in `croccante_handover_total` (see Prometheus metrics).
 ## condell v1 StreamControl (distribute role)
 
 Croccante serves `condell.v1.StreamControl` (`Capabilities`, `Apply`, `Get`,
-`List`, `Stop`) over gRPC on `CONDELL_GRPC_BIND` (default `127.0.0.1:50051`, not
+`List`, `Stop`, and for recordings `ListRecordings` and `ReadRecording`) over gRPC on `CONDELL_GRPC_BIND` (default `127.0.0.1:50051`, not
 published by the image; the Kubernetes Rollout sets `0.0.0.0:50051` and publishes
 it on NodePort `31951`), as pinned in gaulatti/condell#1. Every call carries
 `authorization: Bearer <PAT>` and is authorized through the Authorizer at
@@ -503,6 +504,86 @@ cached for at most 30 seconds, and an unreachable Authorizer refuses new actions
   runs per `(streamId, targetId)`. A failing target does not stop the others; its
   `lastError` says why and never contains a key.
 - **Capacity.** `maxStreams` is `CROCCANTE_MAX_PROGRAMS` (default 16).
+
+### Recording a stream on request
+
+Contract: croccante#68. The code is `condell_recorder.py`; the engine side is in
+`condell_runtime.py`.
+
+**Start and stop.** A Distribute order with the label `recording.id` (value
+`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`, otherwise the order is `INVALID_ARGUMENT`)
+is recorded while the label is on the held stream. Removing or changing the
+label, `Stop`, a lapsed lease or a takeover closes the recording. The recorder
+reads the stream's bus (`rtmp://127.0.0.1:1935/bus/<streamId>`, the feed every
+output copies), so it records the live source or the standby card, whichever the
+channel is sending. It is one more reader of the bus: a label change never
+starts, stops or reconnects an output or the publisher. A renewal, or a new
+generation with the same label, keeps the recording running.
+
+**Status.** While the label is present, `StreamStatus.outputs` has one more
+entry, id `recording`. No real output may be named `recording`.
+
+| State | Meaning |
+|-------|---------|
+| `ACCEPTED` | Armed. The bus has no media yet, or the recorder is finding out what it carries (a few seconds). |
+| `LIVE` | Recording. |
+| `FAILED` | Not recording. `last_error` is one of `disk_full` (the store is at its bound), `capture_interrupted` (the capture stopped; a new part opens by itself) or `recorder_unavailable` (the recorder could not start, or this service has none). It is tried again after 60 seconds. |
+| `EXPIRED` | The order's lease lapsed, like every other output. |
+
+**Parts.** A recording is stored as parts. Each part has its own generated id,
+its own directory `as-aired/<streamId>/<partId>/`, a manifest
+(`docs/recording-contract.md`) and, once closed, one MPEG-TS file
+`artifacts/final.ts`. A new part opens when the label is set or changed, when
+another principal takes the stream over, when the bus went away and came back,
+once an hour (the next part opens before the previous one closes, so the two
+overlap by a moment and nothing is lost), and in the new pod after a deploy. A
+part that recorded nothing is removed. The recording starts a few seconds after
+the label arrives: the recorder first asks the bus what it carries.
+
+**Listing.** `ListRecordings{stream_id}` returns the caller's parts of that
+stream, newest first: `id` (the part's id), `state`, `started_at`, `ended_at`,
+`byte_length`, `duration_ms`, `sha256` and `label` (the `recording.id` it was
+recorded under). `state` is `recording`, `finalizing`, `complete`, `partial` or
+`failed`. `partial` means the capture was interrupted inside the part; such a
+part has no final file. A part whose pod died before closing it shows `failed`
+after 30 minutes and is removed after 7 days. While a part is open,
+`byte_length` and `duration_ms` are what is recorded so far and `sha256` is
+empty.
+
+**Download.** `ReadRecording{stream_id, recording_id, offset}` is server
+streaming: chunks `{data, offset}` of at most 1 MiB of the part's final file,
+from `offset` to its end. It answers `NOT_FOUND` until the part has a final
+file, and `INVALID_ARGUMENT` for an offset outside the file. At most two
+downloads run at once; a third gets `RESOURCE_EXHAUSTED` and can be retried.
+The limit keeps downloads from using the workers that renew the orders on air.
+
+**Who may call.** `ListRecordings` and `ReadRecording` need
+`condell:stream:apply`. A caller gets only the parts recorded while its own
+principal held the stream. A stream another principal holds, or whose parts are
+all another principal's, is `PERMISSION_DENIED`. The principal and the label
+are kept in `recording.json` inside the part's directory, never in the
+manifest. A recording outlives its stream: it can be listed and read after
+`Stop` and after a deploy.
+
+**Storage.** Recordings share the as-aired store and its bounds with the
+`/v1/programs` capture: 50 GiB and 7 days across all streams
+(`capture_runtime.py`). When a part opens, expired closed parts are removed,
+then the oldest closed parts until the store is within its bound. An open part
+is never removed, also when another pod has it open. A closed part keeps its
+segments beside the final file, so it takes about twice its size (about 4 GB per
+recorded hour at 4.6 Mbit/s).
+
+**During a deploy.** Both colours mount the same store. After promotion the
+orders reach the new pod, which opens a new part under the same label. The old
+pod's lease lapses and it closes its part. Both parts are listed by either pod.
+On `SIGTERM` a pod closes its open parts before it exits.
+
+**Isolation.** The engine only tells the recorder what is wanted; the work
+happens on the once-a-second capture thread and on closing threads. Every
+recorder fault is counted and shown as `FAILED recorder_unavailable`; it is
+never raised into `Apply`, `Stop` or the outputs. The capture metrics
+(`croccante_as_aired_capture_*`, label `program`) show a stream's open part
+while it has one.
 
 ## Publishing to a stream
 

@@ -1,5 +1,5 @@
 # Shared filler versions, written outside this manifest and mounted read-only into both colours.
-# Per-pod state and as-aired are ephemeral claims in rollout.yaml, not listed here.
+# Per-pod state is an ephemeral claim in rollout.yaml, not listed here.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -13,3 +13,22 @@ spec:
   resources:
     requests:
       storage: 5Gi
+---
+# As-aired recordings (croccante#68): one persistent claim mounted read-write by both colours, so a
+# recording made before a deploy can be listed and read after it. ReadWriteOnce binds the claim to one
+# node, not to one pod; Helix is a single node, so both colours of the blueGreen Rollout mount it at
+# the same time. The recorder keeps the store within 50 GiB and 7 days (capture_runtime.py); the
+# rest of the 60Gi is room for a part being joined into its final file.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: croccante-as-aired
+  labels:
+    app: croccante
+spec:
+  storageClassName: local-path
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 60Gi

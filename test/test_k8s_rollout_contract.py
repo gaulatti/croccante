@@ -405,9 +405,16 @@ class RolloutContractTests(unittest.TestCase):
         self.assertEqual(volumes["fillers"]["persistentVolumeClaim"]["claimName"], "croccante-fillers")
         self.assertEqual(volumes["aws-credentials"]["secret"]["secretName"], "croccante-aws-credentials")
 
+    def test_as_aired_is_the_persistent_claim_both_colours_write(self):
+        # croccante#68: a recording survives a deploy, so as-aired is not removed with the retired colour.
+        volumes = {volume["name"]: volume for volume in self.rollout["spec"]["template"]["spec"]["volumes"]}
+        mounts = {mount["name"]: mount for mount in _container(self.rollout)["volumeMounts"]}
+        self.assertEqual(volumes["as-aired"], {"name": "as-aired", "persistentVolumeClaim": {"claimName": "croccante-as-aired"}})
+        self.assertNotIn("readOnly", mounts["as-aired"])
+
     def test_ephemeral_claim_sizes_and_storage_class(self):
         volumes = {volume["name"]: volume for volume in self.rollout["spec"]["template"]["spec"]["volumes"]}
-        expected = {"state": "1Gi", "as-aired": "10Gi"}
+        expected = {"state": "1Gi"}
         for name, size in expected.items():
             claim = volumes[name]["ephemeral"]["volumeClaimTemplate"]["spec"]
             self.assertEqual(claim["storageClassName"], "local-path")
@@ -425,7 +432,8 @@ class ServiceAndNetworkContractTests(unittest.TestCase):
         self.policy = _one(objects, "NetworkPolicy")
         self.external_secrets = {item["metadata"]["name"]: item for item in objects if item.get("kind") == "ExternalSecret"}
         self.external_secret = self.external_secrets["croccante-aws"]
-        self.pvc = _one(objects, "PersistentVolumeClaim")
+        self.pvcs = {item["metadata"]["name"]: item for item in objects if item.get("kind") == "PersistentVolumeClaim"}
+        self.pvc = self.pvcs["croccante-fillers"]
         self.service_account = _one(objects, "ServiceAccount")
 
     def test_ingest_is_nodeport_31935_rtmp_and_31951_condell(self):
@@ -531,6 +539,17 @@ class ServiceAndNetworkContractTests(unittest.TestCase):
         self.assertEqual(self.pvc["spec"]["storageClassName"], "local-path")
         self.assertEqual(self.pvc["spec"]["resources"]["requests"]["storage"], "5Gi")
 
+    def test_as_aired_pvc_is_one_local_path_60gi_claim(self):
+        # 60Gi holds the recorder's 50 GiB bound plus a part being joined. ReadWriteOnce is per node, and
+        # Helix is one node, so both colours mount the same claim during a promotion.
+        self.assertEqual(set(self.pvcs), {"croccante-fillers", "croccante-as-aired"})
+        claim = self.pvcs["croccante-as-aired"]
+        self.assertEqual(claim["spec"]["storageClassName"], "local-path")
+        self.assertEqual(claim["spec"]["accessModes"], ["ReadWriteOnce"])
+        self.assertEqual(claim["spec"]["resources"]["requests"]["storage"], "60Gi")
+        bound = re.search(r"^MAX_TOTAL_BYTES = (\d+) \* GIB$", (ROOT / "capture_runtime.py").read_text(), re.M)
+        self.assertLess(int(bound.group(1)), 60)
+
     def test_service_account_exists(self):
         self.assertEqual(self.service_account["metadata"]["name"], "croccante")
 
@@ -555,10 +574,11 @@ class HelixQuotaTests(unittest.TestCase):
 
     def test_pvcs_fit_quota_with_both_colours(self):
         ephemeral_per_pod = sum(1 for volume in self.rollout["spec"]["template"]["spec"]["volumes"] if "ephemeral" in volume)
-        # The shared fillers claim is one PVC however many pods mount it.
+        # The shared fillers and as-aired claims are one PVC each however many pods mount them.
         total = self._colours_up() * ephemeral_per_pod + len(self.pvc_objects)
-        self.assertEqual(ephemeral_per_pod, 2)
-        self.assertEqual(total, 5)
+        self.assertEqual(ephemeral_per_pod, 1)
+        self.assertEqual(len(self.pvc_objects), 2)
+        self.assertEqual(total, 4)
         self.assertLessEqual(total, QUOTA_PVCS)
 
 

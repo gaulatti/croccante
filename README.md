@@ -181,6 +181,7 @@ croccante/
 ├── recording_manifest.py # Versioned recording manifest validation and reports
 ├── as_aired_capture.py  # As-aired recorder: segments, verification, quota, retention
 ├── capture_runtime.py   # Always-on capture driven by Start/Stop and the relay state
+├── condell_recorder.py  # Recording of a condell stream on request (label recording.id)
 ├── contracts/           # Closed machine-readable recording contract schemas
 ├── filler_store.py      # Durable immutable source preparation and validation
 ├── docs/                # Architecture and operations (destined for the wiki)

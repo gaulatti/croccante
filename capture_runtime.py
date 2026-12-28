@@ -88,13 +88,25 @@ class CaptureRuntime:
                 self._failures += 1
 
     # -- lifecycle ---------------------------------------------------------
-    def start(self, *, profile: Mapping[str, Any], destination_count: int, configuration_hash: str) -> None:
-        """Remember what the next session records; it opens when media first goes on air."""
+    def start(
+        self,
+        *,
+        profile: Mapping[str, Any] | None = None,
+        destination_count: int,
+        configuration_hash: str,
+        streams: tuple[dict[str, Any] | None, dict[str, Any] | None] | None = None,
+    ) -> None:
+        """Remember what the next session records; it opens when media first goes on air.
+
+        The declared video and audio facts come from a prepared filler ``profile``, or are given as
+        ``streams`` when the caller measured them (a condell recording, condell_recorder.py).
+        """
 
         self.stop()
         with self._lock:
             try:
-                self._plan = {"profile": stream_profile(profile), "count": destination_count, "hash": configuration_hash}
+                declared = stream_profile(profile) if streams is None else streams
+                self._plan = {"profile": declared, "count": destination_count, "hash": configuration_hash}
             except Exception:  # noqa: BLE001 - capture must never disturb Start
                 self._failures += 1
 
