@@ -34,9 +34,10 @@ spec:
       previewService: croccante-preview
       autoPromotionEnabled: false
       # The retired colour keeps the renderer connected until it is removed, and viewers sit on the new
-      # colour's standby card meanwhile (two minutes at 120 s, 2026-12-28). 40 s is one order renewal
-      # (30 s), so the new colour holds every order, plus a margin.
-      scaleDownDelaySeconds: 40
+      # colour's standby card meanwhile (two minutes at 120 s, 2026-12-28). Alcántara renews every order
+      # ten seconds apart at most (gaulatti/alcantara 9437bbb), so after 15 s the new colour holds every
+      # order: one renewal plus a margin.
+      scaleDownDelaySeconds: 15
   template:
     metadata:
       labels:
