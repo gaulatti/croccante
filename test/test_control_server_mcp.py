@@ -15,6 +15,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import types
@@ -56,7 +57,9 @@ def stub_modules() -> dict[str, object]:
         reason = "invalid"
 
     stubs: dict[str, object] = {
-        "capture_runtime": module("capture_runtime", CaptureRuntime=MagicMock(name="CaptureRuntime")),
+        "capture_runtime": module(
+            "capture_runtime", CaptureRuntime=MagicMock(name="CaptureRuntime"), RETENTION_DAYS=7
+        ),
         "destination_runtime": module("destination_runtime", DestinationRuntime=MagicMock(name="DestinationRuntime")),
         "destination_store": module(
             "destination_store",
@@ -71,6 +74,7 @@ def stub_modules() -> dict[str, object]:
             FillerStore=MagicMock(name="FillerStore"),
             PreparationError=PreparationError,
             canonical_json=lambda value: json.dumps(value, sort_keys=True, separators=(",", ":")),
+            IDENTIFIER=re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$"),
         ),
         "relay_metrics": MagicMock(name="relay_metrics"),
     }
