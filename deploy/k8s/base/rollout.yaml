@@ -33,7 +33,10 @@ spec:
       activeService: croccante-ingest
       previewService: croccante-preview
       autoPromotionEnabled: false
-      scaleDownDelaySeconds: 120
+      # The retired colour keeps the renderer connected until it is removed, and viewers sit on the new
+      # colour's standby card meanwhile (two minutes at 120 s, 2026-12-28). 40 s is one order renewal
+      # (30 s), so the new colour holds every order, plus a margin.
+      scaleDownDelaySeconds: 40
   template:
     metadata:
       labels:

@@ -82,7 +82,7 @@ inside 30000–32767 and below the ephemeral range.
 
 | Object | Purpose |
 |--------|---------|
-| `Rollout/croccante` | blueGreen: `activeService` `croccante-ingest`, `previewService` `croccante-preview`, `autoPromotionEnabled: false`, `scaleDownDelaySeconds: 120`. One pod per colour. `CONDELL_GRPC_BIND=0.0.0.0:50051`. |
+| `Rollout/croccante` | blueGreen: `activeService` `croccante-ingest`, `previewService` `croccante-preview`, `autoPromotionEnabled: false`, `scaleDownDelaySeconds: 40`. One pod per colour. `CONDELL_GRPC_BIND=0.0.0.0:50051`. |
 | `Service/croccante-ingest` | The active colour. NodePort `31935` to `1935` (RTMP) and NodePort `31951` to `50051` (condell). `externalTrafficPolicy: Local`, so the NetworkPolicy sees the client address. |
 | `Service/croccante-preview` | ClusterIP `1935` and `8081`. The preview colour. |
 | `NetworkPolicy/croccante-relay` | Ingress: `1935` from namespace `alana` and from `192.168.0.0/16`; `50051` (condell) from `192.168.0.0/16`; no ingress to `8081`. Egress: TCP `1935` to `192.168.0.99/32` (Copacabana), DNS to `kube-system`, TCP `443` (AWS Secrets Manager and the Authorizer). |
@@ -150,6 +150,11 @@ No pre-promotion handover analysis runs yet, so promotion moves the publisher an
 carries no session state. Check that the new colour shows the streams you expect
 before you promote; condell clients re-apply their orders to the new colour.
 
+The renderer stays connected to the retired colour until that pod is removed,
+40 s after promotion; by then the new colour holds every order (orders are
+renewed every 30 s). Until the renderer moves, the new colour sends its standby
+card, so expect well under a minute of it on each channel.
+
 ### Abort
 
 Abort before promotion, or on a failed preview. The preview colour is scaled
@@ -162,7 +167,7 @@ kubectl argo rollouts abort croccante -n croccante
 ### Undo
 
 Undo returns to the previous ReplicaSet. The previous colour is kept for
-`scaleDownDelaySeconds` (120 s) after promotion. Undo inside that window is a
+`scaleDownDelaySeconds` (40 s) after promotion. Undo inside that window is a
 switch back. Undo after it scales the previous ReplicaSet up again, as a fresh
 pod with empty `state`; it mounts the same `as-aired` claim.
 
