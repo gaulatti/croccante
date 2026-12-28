@@ -135,6 +135,10 @@ class SettingsTests(Base):
         with self.assertRaises(CaptureConfigError):
             CaptureSettings.from_mapping(broken, root=self.root)
 
+    def test_segments_keep_the_running_clock_so_the_joined_file_has_its_real_length(self) -> None:
+        command = build_capture_command(self.settings, self.root / "s", 1)
+        self.assertNotIn("-reset_timestamps", command)
+
     def test_command_builders_copy_streams_and_never_contain_destinations(self) -> None:
         command = build_capture_command(self.settings, self.root / "s", 3)
         self.assertEqual(command[0], "ffmpeg")
