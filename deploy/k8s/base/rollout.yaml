@@ -167,5 +167,9 @@ spec:
         - name: metrics-token
           secret:
             secretName: croccante-metrics-token
+            # Optional: a colour must start before the token exists in the secret store (a new
+            # colour sat in ContainerCreating for hours on 2026-12-28). Without it the metrics
+            # listener answers 401; the pods must be restarted once the token is stored.
+            optional: true
             # 256 is octal 0400: readable by the container user (root) only.
             defaultMode: 256

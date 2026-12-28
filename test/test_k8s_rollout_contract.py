@@ -640,7 +640,11 @@ class TokenMountContractTests(unittest.TestCase):
     def test_token_volumes_are_the_external_secret_targets_and_owner_read_only(self):
         for name in ("control-token", "handover-token", "metrics-token"):
             # 256 is octal 0400.
-            self.assertEqual(self.volumes[name], {"name": name, "secret": {"secretName": f"croccante-{name}", "defaultMode": 256}})
+            secret = {"secretName": f"croccante-{name}", "defaultMode": 256}
+            if name == "metrics-token":
+                # A colour starts before the metrics token is stored; the two control tokens stay required.
+                secret["optional"] = True
+            self.assertEqual(self.volumes[name], {"name": name, "secret": secret})
 
     def test_no_secret_value_is_committed(self):
         for path in sorted(K8S.rglob("*.yaml")):
