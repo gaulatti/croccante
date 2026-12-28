@@ -324,7 +324,8 @@ class RolloutContractTests(unittest.TestCase):
         self.assertEqual(blue_green["activeService"], "croccante-ingest")
         self.assertEqual(blue_green["previewService"], "croccante-preview")
         self.assertIs(blue_green["autoPromotionEnabled"], False)
-        self.assertEqual(blue_green["scaleDownDelaySeconds"], 120)
+        # One order renewal (30 s) plus a margin: the renderer moves when the retired colour is removed.
+        self.assertEqual(blue_green["scaleDownDelaySeconds"], 40)
         self.assertNotIn("prePromotionAnalysis", blue_green)
         self.assertNotIn("postPromotionAnalysis", blue_green)
 
