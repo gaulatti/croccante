@@ -143,6 +143,8 @@ def build_capture_command(settings: CaptureSettings, session_dir: Path, start_nu
     the destination supervisors read it; a live input is read as it arrives.
     """
 
+    # Segments keep the source's running timestamps. The final artifact is the segments joined byte
+    # for byte, so a clock that restarted in each one made players read a one-hour file as six seconds.
     source = source or settings.source
     paced = ["-re", "-stream_loop", "-1", "-fflags", "+genpts"] if source.startswith("/") else []
     return [
@@ -150,7 +152,6 @@ def build_capture_command(settings: CaptureSettings, session_dir: Path, start_nu
         "-map", "0", "-c", "copy", "-f", "segment",
         "-segment_time", str(settings.segment_seconds),
         "-segment_format", CONTAINER, "-segment_start_number", str(start_number),
-        "-reset_timestamps", "1",
         str(session_dir / "artifacts" / f"segment-%06d.{EXTENSION}"),
     ]
 
