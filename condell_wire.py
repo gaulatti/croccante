@@ -103,6 +103,21 @@ class StreamStatus:
 
 
 @dataclass(frozen=True)
+class Recording:
+    """One recorded part of a stream (croccante#68). ``id`` is the part's own id; ``label`` is the order's
+    ``recording.id``. Times are RFC 3339, empty when unknown."""
+
+    id: str
+    state: str
+    started_at: str = ""
+    ended_at: str = ""
+    byte_length: int = 0
+    duration_ms: int = 0
+    sha256: str = ""
+    label: str = ""
+
+
+@dataclass(frozen=True)
 class Capabilities:
     contract: str
     roles: tuple[int, ...]
@@ -356,6 +371,25 @@ def decode_stop_request(data: bytes) -> tuple[str, int]:
     return _text(fields, 1), _int(fields, 2)
 
 
+def encode_list_recordings_request(stream_id: str) -> bytes:
+    """ListRecordingsRequest: stream_id=1."""
+    return _string(1, stream_id)
+
+
+def decode_list_recordings_request(data: bytes) -> str:
+    return _text(parse(data), 1)
+
+
+def encode_read_recording_request(stream_id: str, recording_id: str, offset: int = 0) -> bytes:
+    """ReadRecordingRequest: stream_id=1 recording_id=2 offset=3."""
+    return _string(1, stream_id) + _string(2, recording_id) + _integer(3, offset)
+
+
+def decode_read_recording_request(data: bytes) -> tuple[str, str, int]:
+    fields = parse(data)
+    return _text(fields, 1), _text(fields, 2), _int(fields, 3)
+
+
 # --- responses ------------------------------------------------------------
 
 def encode_capabilities(value: Capabilities) -> bytes:
@@ -428,6 +462,45 @@ def encode_list_response(streams: list[StreamStatus] | tuple[StreamStatus, ...])
 
 def decode_list_response(data: bytes) -> tuple[StreamStatus, ...]:
     return tuple(_decode_stream_status(item) for item in _messages(parse(data), 1))
+
+
+def encode_recording(value: Recording) -> bytes:
+    """Recording: id=1 state=2 started_at=3 ended_at=4 byte_length=5 duration_ms=6 sha256=7 label=8."""
+    return (
+        _string(1, value.id)
+        + _string(2, value.state)
+        + _string(3, value.started_at)
+        + _string(4, value.ended_at)
+        + _integer(5, value.byte_length)
+        + _integer(6, value.duration_ms)
+        + _string(7, value.sha256)
+        + _string(8, value.label)
+    )
+
+
+def encode_list_recordings_response(recordings: list[Recording] | tuple[Recording, ...]) -> bytes:
+    """ListRecordingsResponse: recordings=1."""
+    return b"".join(_message(1, encode_recording(item)) for item in recordings)
+
+
+def decode_list_recordings_response(data: bytes) -> tuple[Recording, ...]:
+    return tuple(
+        Recording(
+            id=_text(item, 1), state=_text(item, 2), started_at=_text(item, 3), ended_at=_text(item, 4),
+            byte_length=_int(item, 5), duration_ms=_int(item, 6), sha256=_text(item, 7), label=_text(item, 8),
+        )
+        for item in _messages(parse(data), 1)
+    )
+
+
+def encode_read_recording_chunk(data: bytes, offset: int) -> bytes:
+    """ReadRecordingChunk: data=1 offset=2. ``offset`` is where ``data`` starts in the artifact."""
+    return (_bytes_field(1, data) if data else b"") + _integer(2, offset)
+
+
+def decode_read_recording_chunk(data: bytes) -> tuple[bytes, int]:
+    fields = parse(data)
+    return _last(fields, 1, bytes) or b"", _int(fields, 2)
 
 
 # --- google.rpc.Status with google.rpc.ErrorInfo --------------------------------

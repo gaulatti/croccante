@@ -13,8 +13,10 @@
 # both values in Secrets Manager, the Secrets do not exist and the pods wait in ContainerCreating.
 # A subPath mount does not follow a rotated value: restart the pods after a rotation.
 #
-# Per-pod state and as-aired use ephemeral claims: a blueGreen Rollout has no
-# volumeClaimTemplates, and a retired colour's claims are removed with its pod.
+# Per-pod state uses an ephemeral claim: a blueGreen Rollout has no
+# volumeClaimTemplates, and a retired colour's claim is removed with its pod.
+# as-aired is the persistent claim croccante-as-aired (pvc.yaml), mounted by both
+# colours, so a recording survives a deploy (croccante#68).
 apiVersion: argoproj.io/v1alpha1
 kind: Rollout
 metadata:
@@ -125,15 +127,12 @@ spec:
                 resources:
                   requests:
                     storage: 1Gi
+        # One claim for both colours. It is ReadWriteOnce, which binds it to one node, not
+        # to one pod: Helix is a single node, so the old and the new colour mount it together
+        # during a promotion. Each pod writes only session directories it created itself.
         - name: as-aired
-          ephemeral:
-            volumeClaimTemplate:
-              spec:
-                accessModes: [ReadWriteOnce]
-                storageClassName: local-path
-                resources:
-                  requests:
-                    storage: 10Gi
+          persistentVolumeClaim:
+            claimName: croccante-as-aired
         - name: fillers
           persistentVolumeClaim:
             claimName: croccante-fillers

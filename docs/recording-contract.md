@@ -157,6 +157,32 @@ destination identifiers, URLs,
 credentials, user identifiers, or raw errors. Error counts are sorted, so the
 same valid manifest always produces identical bytes.
 
+## Recordings of a condell stream
+
+A recording asked for with the order label `recording.id` (croccante#68,
+`condell_recorder.py`) is stored as v1 sessions, one per part. Three things
+differ from a `/v1/programs` session, all inside the v1 rules:
+
+- **Profile.** A condell order declares no profile. The recorder asks the bus
+  what it carries before a part opens and declares that. The bus may change
+  source inside the feed (live, standby card) and the two may differ in size or
+  frame rate; the part keeps recording and its profile stays the one it opened
+  with. Segment durations are measured, segment profiles are not compared.
+- **Source timeline.** Captured time is `live`: the timeline does not tell the
+  live source from the standby card.
+- **Delivery.** There is one slot. It stands for the recording itself: its one
+  attempt is `accepted` when bytes were recorded. The outputs of the order are
+  not in the manifest.
+
+A part whose capture process ended is closed and a new part is opened, so a
+part has no gap and always gets a final artifact. The exception is a capture
+that dies in the instant the recorder is polling it: that part is `partial`
+with no final artifact.
+
+The owning principal and the label are in `recording.json` in the part's
+directory. They are not in the manifest or the report, which stay free of
+program ids, principals, URLs and keys.
+
 ## Contract fixtures
 
 `test/fixtures/recording` includes complete, partial, crashed-and-recovered,

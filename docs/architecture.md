@@ -53,6 +53,12 @@ out to its destination.
   50 GiB storage bound and 168-hour retention apply across all programs. Over
   quota, the oldest terminal session of any program is deleted first. Running and
   legal-hold sessions are never deleted.
+- **Recording on request.** A condell order with the label `recording.id` is
+  recorded by `condell_recorder.py`, which reads the stream's bus like an output
+  does and writes as-aired sessions ("parts") under `as-aired/<streamId>/`. The
+  store is a persistent volume shared by both colours, so recordings survive a
+  deploy. `ListRecordings` and `ReadRecording` on `condell.v1.StreamControl`
+  list and download them (operations: "Recording a stream on request").
 
 ## Why supervisors instead of nginx `push`
 

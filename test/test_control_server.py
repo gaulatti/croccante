@@ -1034,6 +1034,31 @@ class AsAiredCaptureWiringTest(ControlServerCase):
         self.assertEqual(sleeps, [self.cs.CAPTURE_INTERVAL_SECONDS] * 3)
         self.assertEqual(tick.call_count, 2)
 
+    def test_the_capture_loop_ticks_the_condell_recorder_too(self) -> None:
+        def sleep(_seconds: float) -> None:
+            if recorder_tick.call_count:
+                raise SystemExit(0)
+
+        with patch.object(self.cs, "time", types.SimpleNamespace(sleep=sleep, monotonic=time.monotonic)), \
+                patch.object(self.cs, "capture_tick"), patch.object(self.cs.RECORDER, "tick") as recorder_tick:
+            with self.assertRaises(SystemExit):
+                self.cs.run_capture()
+        recorder_tick.assert_called_once_with()
+
+    def test_the_engine_records_on_the_as_aired_storage(self) -> None:
+        self.assertIs(self.cs.ENGINE._recorder, self.cs.RECORDER)
+        self.assertEqual(self.cs.RECORDER.root, self.cs.CAPTURE_ROOT)
+
+    def test_an_open_condell_recording_is_what_the_capture_metrics_and_the_assistant_see(self) -> None:
+        recording = {"state": "recording", "segments": 7, "bytes": 99, "recorder_failures": 0}
+        with patch.object(self.cs.RECORDER, "snapshot", return_value=recording) as snapshot:
+            self.assertEqual(self.cs.all_as_aired(), {PROGRAM: recording})
+            samples = parse_exposition(self.call("GET", "/metrics")[1]["text"])
+        snapshot.assert_called_with(PROGRAM)
+        values = {(name, tuple(sorted(labels.items()))): value for name, labels, value in samples}
+        self.assertEqual(values[("croccante_as_aired_capture_segments", (("program", PROGRAM),))], 7.0)
+        self.assertEqual(self.cs.all_as_aired()[PROGRAM]["segments"], 3)  # no open recording: the legacy capture
+
     def test_metrics_expose_the_bounded_capture_state_and_counts(self) -> None:
         samples = parse_exposition(self.call("GET", "/metrics")[1]["text"])
         values = {(name, tuple(sorted(labels.items()))): value for name, labels, value in samples}
@@ -1114,9 +1139,10 @@ class ProcessEntryPointTest(unittest.TestCase):
                 break
             time.sleep(0.01)
         self.assertEqual(started, ["loop"])
-        with self.assertRaises(SystemExit):
+        with patch.object(module.RECORDER, "shutdown") as shutdown, self.assertRaises(SystemExit):
             self.handlers[signal.SIGTERM](signal.SIGTERM, None)
         self.assertEqual([call for call, _ in capture.calls], ["stop", "wait"])
+        shutdown.assert_called_once_with(20)  # open condell recordings are closed before the pod goes
 
     def test_creating_a_program_preserves_an_existing_requested_state(self) -> None:
         module = load_server(self.environment)

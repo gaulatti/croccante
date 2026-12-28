@@ -31,6 +31,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 from urllib.request import urlopen
 
+import condell_recorder
 import condell_runtime
 import destination_store
 from capture_runtime import CaptureRuntime
@@ -410,6 +411,11 @@ def publish_slates(path: Path | None = None) -> None:
     _published_slates = slates
 
 
+def capture_snapshot(program_id: str, program: Program) -> dict[str, int | str]:
+    """What the program's capture is doing: its condell recording's open part when it has one, else its legacy capture."""
+    return RECORDER.snapshot(program_id) or program.capture.snapshot()
+
+
 def run_capture() -> None:
     while True:
         time.sleep(CAPTURE_INTERVAL_SECONDS)
@@ -419,6 +425,8 @@ def run_capture() -> None:
         publish_slates()
         for _program_id, program in REGISTRY.items():
             capture_tick(program)
+        # Recordings asked for by a condell order's label (croccante#68). It never raises.
+        RECORDER.tick()
 
 
 def apply_command(
@@ -721,6 +729,9 @@ class ProgramHost:
         return LEGACY_MODE_STATES.get(str(state["mode"]), condell_runtime.wire.FAILED), state["requestedState"] == "started"
 
 
+# Recordings a condell order asks for with the label recording.id (croccante#68), on the as-aired storage.
+RECORDER = condell_recorder.StreamRecorder(CAPTURE_ROOT)
+
 ENGINE = condell_runtime.StreamEngine(
     authorizer=condell_runtime.CachedAuthorizer(condell_runtime.authorizer_from_environment()),
     host=ProgramHost(),
@@ -730,6 +741,7 @@ ENGINE = condell_runtime.StreamEngine(
     # Unset advertises nothing, and Alcántara then skips the render order (no-ingest-url).
     ingest_rtmp_url=os.environ.get("CONDELL_INGEST_RTMP_URL", "").strip(),
     service_version=os.environ.get("CROCCANTE_BUILD_VERSION", "development"),
+    recorder=RECORDER,
 )
 
 
@@ -765,7 +777,7 @@ def all_destination_state() -> list[dict[str, object]]:
 
 
 def all_as_aired() -> dict[str, object]:
-    return {program_id: program.capture.snapshot() for program_id, program in REGISTRY.items()}
+    return {program_id: capture_snapshot(program_id, program) for program_id, program in REGISTRY.items()}
 
 
 def all_health() -> dict[str, object]:
@@ -858,7 +870,7 @@ class Handler(BaseHTTPRequestHandler):
                 relay_metrics.collect(programs)
                 + self.filler_metrics()
                 + relay_metrics.render_program_captures(
-                    [(program_id, program.capture.snapshot()) for program_id, program in REGISTRY.items()]
+                    [(program_id, capture_snapshot(program_id, program)) for program_id, program in REGISTRY.items()]
                 )
                 + "\n".join(publish_metric_lines()) + "\n"
                 + mcp_metrics.render()
@@ -1364,6 +1376,8 @@ def main() -> None:
     threading.Thread(target=run_capture, name="as-aired-capture", daemon=True).start()
 
     def stop_runtime(*_args: object) -> None:
+        # Open recordings are closed first, so the part this pod was writing is finalized before it goes.
+        RECORDER.shutdown(20)
         for _program_id, program in REGISTRY.items():
             program.capture.stop()
             program.capture.wait(10)

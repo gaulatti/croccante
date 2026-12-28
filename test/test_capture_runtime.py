@@ -103,6 +103,19 @@ class LifecycleTests(RuntimeCase):
         self.assertFalse(self.root.exists())
         self.assertEqual(self.runtime.snapshot()["state"], "unavailable")
 
+    def test_measured_streams_are_declared_as_given(self) -> None:
+        video = {"codec": "h264", "width": 1920, "height": 1080, "frameRate": {"numerator": 30000, "denominator": 1001}}
+        self.runtime.start(streams=(video, None), destination_count=1, configuration_hash=HASH)
+        self.runtime.tick(live_source=LIVE, filler_source=None, destinations=["relaying"])
+        [manifest] = self.manifests()
+        validate_manifest(manifest)
+        self.assertEqual((manifest["capture"]["profile"]["video"], manifest["capture"]["profile"]["audio"]), (video, None))
+
+    def test_a_start_with_neither_a_profile_nor_streams_is_a_counted_fault(self) -> None:
+        self.runtime.start(destination_count=1, configuration_hash=HASH)
+        self.runtime.tick(live_source=LIVE, filler_source=None, destinations=["relaying"])
+        self.assertEqual((self.commands, self.runtime.snapshot()["recorder_failures"]), ([], 1))
+
     def test_a_tick_before_start_records_nothing(self) -> None:
         self.runtime.tick(live_source=LIVE, filler_source=None, destinations=["relaying"])
         self.assertEqual(self.commands, [])

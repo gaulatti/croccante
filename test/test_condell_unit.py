@@ -795,7 +795,7 @@ class ServiceTest(EngineCase):
 
     def test_every_method_serves_the_engine(self) -> None:
         handlers = self.service.method_handlers()
-        self.assertEqual(set(handlers), {"Capabilities", "Apply", "Get", "List", "Stop"})
+        self.assertEqual(set(handlers), {"Capabilities", "Apply", "Get", "List", "Stop", "ListRecordings"})
         capabilities = wire.decode_capabilities(handlers["Capabilities"](b"", FakeContext("")))
         self.assertEqual(capabilities.roles, (wire.DISTRIBUTE,))
         applied = wire.decode_stream_status(handlers["Apply"](wire.encode_apply_request(order()), FakeContext()))
@@ -839,6 +839,7 @@ def fake_grpc(bind_result: int = 1) -> types.SimpleNamespace:
         StatusCode=types.SimpleNamespace(NOT_FOUND="code:not-found"),
         server=MagicMock(return_value=server),
         unary_unary_rpc_method_handler=lambda method: ("handler", method),
+        unary_stream_rpc_method_handler=lambda method: ("stream-handler", method),
         method_handlers_generic_handler=lambda service, handlers: (service, handlers),
         RpcError=type("RpcError", (Exception,), {}),
     )
@@ -854,7 +855,10 @@ class ServeTest(EngineCase):
         server.start.assert_called_once_with()
         (generic,), = server.add_generic_rpc_handlers.call_args.args
         self.assertEqual(generic[0], "condell.v1.StreamControl")
-        self.assertEqual(set(generic[1]), {"Capabilities", "Apply", "Get", "List", "Stop"})
+        self.assertEqual({name for name, handler in generic[1].items() if handler[0] == "handler"},
+                         {"Capabilities", "Apply", "Get", "List", "Stop", "ListRecordings"})
+        # The download is the one server-streaming method (croccante#68).
+        self.assertEqual({name for name, handler in generic[1].items() if handler[0] == "stream-handler"}, {"ReadRecording"})
         self.assertEqual(service.status_code("NOT_FOUND"), "code:not-found")
 
     def test_serve_imports_grpc_lazily_and_refuses_a_failed_bind(self) -> None:

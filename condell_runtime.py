@@ -28,7 +28,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Callable, Iterable, Mapping, Protocol
+from typing import Callable, Iterable, Iterator, Mapping, Protocol
 from urllib.parse import quote, urlsplit
 
 import condell_wire as wire
@@ -56,6 +56,7 @@ STATUS_CODES = {
     "PERMISSION_DENIED": 7,
     "RESOURCE_EXHAUSTED": 8,
     "FAILED_PRECONDITION": 9,
+    "UNIMPLEMENTED": 12,
     "UNAVAILABLE": 14,
     "UNAUTHENTICATED": 16,
 }
@@ -75,6 +76,17 @@ PUBLISH_APPLICATIONS = frozenset({"ingest", "live"})
 DEFAULT_GRPC_BIND = "127.0.0.1:50051"
 DEFAULT_AUTHORIZER = "api.pompeii.gaulatti.com:443"
 _REASON = re.compile(r"^[a-z0-9_-]{1,64}$")
+
+# Recording on request (croccante#68): the order label that asks for it, the id of the recorder's entry in
+# StreamStatus.outputs (no real output may use it), and what a download is cut into.
+RECORDING_LABEL = "recording.id"
+RECORDING_TARGET = "recording"
+RECORDER_UNAVAILABLE = "recorder_unavailable"
+RECORDING_CHUNK_BYTES = 1024 * 1024
+# Downloads served at once. Each holds one of the gRPC server's workers for as long as it lasts, and the
+# orders that keep the channels on air are renewed through the same workers.
+MAX_CONCURRENT_READS = 2
+_RECORDING_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 
 # Supervisor mode (relay-dest.sh) to TargetStatus state.
 OUTPUT_MODE_STATES = {
@@ -129,6 +141,26 @@ class Host(Protocol):
 
     def legacy_state(self, stream_id: str) -> tuple[int, bool]:
         """(State, session started) of a stream created by the /v1/programs adapter."""
+
+
+class Recorder(Protocol):
+    """Records a stream's bus on request (condell_recorder.StreamRecorder). The engine guards every call."""
+
+    def arm(self, stream_id: str, label: str, principal: str) -> None:
+        """Record the stream under the label for the principal. The same label and principal change nothing."""
+
+    def disarm(self, stream_id: str) -> None:
+        """Close the stream's recording, if any."""
+
+    def state(self, stream_id: str) -> tuple[int, str] | None:
+        """(State, closed error code) of the stream's recorder, or None when it is not armed."""
+
+    def parts(self, stream_id: str) -> list:
+        """Every recorded part of the stream, newest first: (recording, principal, final path or None)."""
+
+
+def recording_label(order: Order | None) -> str | None:
+    return None if order is None else dict(order.labels).get(RECORDING_LABEL)
 
 
 def output_state(mode: str) -> int:
@@ -275,9 +307,11 @@ class StreamEngine:
         ingest_rtmp_url: str = "",
         service_version: str = "development",
         audit: Callable[[Mapping[str, object]], None] = print_audit,
+        recorder: Recorder | None = None,
     ) -> None:
         self._authorizer = authorizer
         self._host = host
+        self._recorder = recorder
         self._resolve_key = resolve_key
         self._clock = clock
         self.max_streams = max_streams
@@ -357,6 +391,7 @@ class StreamEngine:
                 stream.failed_outputs = {}
                 stream.running = ()
                 self._stop_host(stream.stream_id)
+                self._record(stream)
                 self._audit("expire", True, principal=stream.holder, stream_id=stream.stream_id,
                             generation=stream.order.generation, reason="lease-expired")
                 if stream.publisher is not None:
@@ -399,10 +434,15 @@ class StreamEngine:
             raise invalid("lease_seconds must be within 30..3600")
         if not 1 <= len(order.outputs) <= MAX_OUTPUTS:
             raise invalid("a distribute order has 1..20 outputs")
+        label = recording_label(order)
+        if label is not None and not STREAM_ID.fullmatch(label):
+            raise invalid(f"label {RECORDING_LABEL} does not match the contract pattern")
         seen: set[str] = set()
         for target in order.outputs:
             if not STREAM_ID.fullmatch(target.id) or target.id in seen:
                 raise invalid("each output needs a unique, valid id")
+            if target.id == RECORDING_TARGET:
+                raise invalid(f"output id {RECORDING_TARGET} is reserved for the recorder")
             seen.add(target.id)
             parts = urlsplit(target.url)
             if parts.scheme not in OUTPUT_SCHEMES or not parts.hostname or parts.username or parts.password:
@@ -488,6 +528,8 @@ class StreamEngine:
             stream.order, stream.holder, stream.legacy, stream.expired = order, principal, False, False
             stream.lease_expires = self._clock() + order.lease_seconds
             stream.failed_outputs = failures
+            # The label decides the recording, after the outputs: it never starts, stops or changes one.
+            self._record(stream)
             reason = "takeover" if takeover else "created" if created else "updated"
             self._audit("apply", True, reason=reason, **context)
             return self._status(stream), created
@@ -566,12 +608,116 @@ class StreamEngine:
                 self._stop_host(stream_id)
             stream.order, stream.legacy, stream.running, stream.failed_outputs = None, False, (), {}
             stream.lease_expires = 0.0
+            self._record(stream)
             self._audit("stop", True, reason="takeover" if holder != principal else "stopped", **context)
             if stream.publisher is None:
                 del self._streams[stream_id]
                 return StreamStatus(stream_id, generation)
             stream.holder = stream.publisher.principal
             return self._status(stream)
+
+    # --- recording on request (croccante#68) ---------------------------------------
+
+    def _record(self, stream: _Stream) -> None:
+        """Tell the recorder what the stream's order asks for now. A recorder fault is audited, never raised."""
+        if self._recorder is None:
+            return
+        label = None if stream.expired else recording_label(stream.order)
+        try:
+            if label is None:
+                self._recorder.disarm(stream.stream_id)
+            else:
+                self._recorder.arm(stream.stream_id, label, stream.holder)
+        except Exception as exc:  # noqa: BLE001 - delivery must not notice a recorder fault
+            self._audit_sink({"action": "recording", "decision": "refused", "reason": RECORDER_UNAVAILABLE,
+                              "stream_id": stream.stream_id, "error": type(exc).__name__})
+
+    def _recording_status(self, stream: _Stream) -> TargetStatus:
+        if stream.expired:
+            return TargetStatus(RECORDING_TARGET, wire.EXPIRED)
+        try:
+            state = self._recorder.state(stream.stream_id) if self._recorder is not None else None
+        except Exception:  # noqa: BLE001 - a status read must not notice a recorder fault
+            state = None
+        if state is None:
+            return TargetStatus(RECORDING_TARGET, wire.FAILED, RECORDER_UNAVAILABLE)
+        return TargetStatus(RECORDING_TARGET, *state)
+
+    def _recorded_parts(self, token: str, stream_id: str, action: str) -> tuple[str, list]:
+        """The caller's principal and every part of the stream, after the checks List and Read share."""
+        principal = self._decide(token, APPLY, action, stream_id)
+        context = {"principal": principal, "permission": APPLY, "stream_id": stream_id}
+        if not STREAM_ID.fullmatch(stream_id):
+            raise self._refuse(ControlError("INVALID_ARGUMENT", "", "stream_id does not match the contract pattern"),
+                               action, **context)
+        if self._recorder is None:
+            raise self._refuse(ControlError("UNIMPLEMENTED", "", "this service has no recorder"), action, **context)
+        with self._lock:
+            self.sweep()
+            stream = self._streams.get(stream_id)
+            held_by_another = (
+                stream is not None and stream.order is not None and not stream.expired and stream.holder != principal
+            )
+        if held_by_another:
+            raise self._refuse(ControlError("PERMISSION_DENIED"), action, **context)
+        try:
+            parts = list(self._recorder.parts(stream_id))
+        except Exception as exc:  # noqa: BLE001 - reported key-free
+            self._audit_sink({"action": action, "decision": "refused", "reason": RECORDER_UNAVAILABLE,
+                              "stream_id": stream_id, "error": type(exc).__name__})
+            raise ControlError("UNAVAILABLE", RECORDER_UNAVAILABLE) from None
+        return principal, parts
+
+    def list_recordings(self, token: str, stream_id: str) -> list[wire.Recording]:
+        """The caller's recorded parts of the stream, newest first.
+
+        The caller needs condell:stream:apply, and sees the parts recorded while its own principal held the
+        stream. A stream held by another principal, or whose parts are all another principal's, is refused.
+        """
+        principal, parts = self._recorded_parts(token, stream_id, "list-recordings")
+        mine = [part.recording for part in parts if part.principal == principal]
+        if parts and not mine:
+            raise self._refuse(ControlError("PERMISSION_DENIED"), "list-recordings", principal=principal,
+                               permission=APPLY, stream_id=stream_id)
+        return mine
+
+    def read_recording(self, token: str, stream_id: str, recording_id: str, offset: int) -> Iterator[tuple[bytes, int]]:
+        """Chunks (data, offset) of one part's final MPEG-TS from ``offset``, each at most 1 MiB.
+
+        NOT_FOUND until the part has a final artifact. Every check is made before the first chunk; the file
+        is opened when the first chunk is asked for.
+        """
+        principal, parts = self._recorded_parts(token, stream_id, "read-recording")
+        context = {"principal": principal, "permission": APPLY, "stream_id": stream_id}
+        part = next((item for item in parts if item.recording.id == recording_id), None) \
+            if _RECORDING_ID.fullmatch(recording_id) else None
+        if part is None:
+            raise ControlError("NOT_FOUND", "", "recording not found")
+        if part.principal != principal:
+            raise self._refuse(ControlError("PERMISSION_DENIED"), "read-recording", **context)
+        if part.final is None:
+            raise ControlError("NOT_FOUND", "", "recording has no final artifact yet")
+        if not 0 <= offset <= part.recording.byte_length:
+            raise ControlError("INVALID_ARGUMENT", "", "offset is outside the recording")
+        self._audit("read-recording", True, reason="started", **context)
+        final = part.final
+
+        def chunks() -> Iterator[tuple[bytes, int]]:
+            position = offset
+            try:
+                source = final.open("rb")
+            except OSError:  # retention removed the part since it was listed
+                raise ControlError("NOT_FOUND", "", "recording not found") from None
+            with source:
+                source.seek(position)
+                while True:
+                    data = source.read(RECORDING_CHUNK_BYTES)
+                    if not data:
+                        return
+                    yield data, position
+                    position += len(data)
+
+        return chunks()
 
     # --- publishers (rules 4 and 5) ------------------------------------------
 
@@ -729,6 +875,8 @@ class StreamEngine:
                 else TargetStatus(target.id, *states.get(target.id, (wire.ACCEPTED, "")))
                 for target in order.outputs
             )
+            if recording_label(order) is not None:
+                outputs += (self._recording_status(stream),)
         return StreamStatus(generation=order.generation if order else 0, state=state, outputs=outputs, **common)
 
 
@@ -747,6 +895,7 @@ class StreamControlService:
     def __init__(self, engine: StreamEngine, status_code: Callable[[str], object] = str) -> None:
         self.engine = engine
         self.status_code = status_code
+        self._reads = threading.BoundedSemaphore(MAX_CONCURRENT_READS)
 
     def method_handlers(self) -> dict[str, Callable[[bytes, object], bytes]]:
         return {
@@ -755,7 +904,12 @@ class StreamControlService:
             "Get": self.get,
             "List": self.list,
             "Stop": self.stop,
+            "ListRecordings": self.list_recordings,
         }
+
+    def stream_handlers(self) -> dict[str, Callable[[bytes, object], Iterator[bytes]]]:
+        """The server-streaming methods."""
+        return {"ReadRecording": self.read_recording}
 
     def capabilities(self, request: bytes, context: object) -> bytes:
         return wire.encode_capabilities(self.engine.capabilities())
@@ -780,6 +934,26 @@ class StreamControlService:
             self.engine.stop(token, *wire.decode_stop_request(request))
         ))
 
+    def list_recordings(self, request: bytes, context: object) -> bytes:
+        return self._run(context, lambda token: wire.encode_list_recordings_response(
+            self.engine.list_recordings(token, wire.decode_list_recordings_request(request))
+        ))
+
+    def read_recording(self, request: bytes, context) -> Iterator[bytes]:
+        """Server streaming: the final MPEG-TS of one part from the requested offset, in chunks of at most 1 MiB."""
+        token = bearer_token(context.invocation_metadata())
+        if not self._reads.acquire(blocking=False):
+            self._abort(context, ControlError("RESOURCE_EXHAUSTED", "", "too many downloads at once"))
+        try:
+            for data, offset in self.engine.read_recording(token, *wire.decode_read_recording_request(request)):
+                yield wire.encode_read_recording_chunk(data, offset)
+        except wire.WireError:
+            self._abort(context, ControlError("INVALID_ARGUMENT", "", "malformed request"))
+        except ControlError as error:
+            self._abort(context, error)
+        finally:
+            self._reads.release()
+
     def _run(self, context, action: Callable[[str], bytes]) -> bytes:
         token = bearer_token(context.invocation_metadata())
         try:
@@ -788,6 +962,9 @@ class StreamControlService:
             error = ControlError("INVALID_ARGUMENT", "", "malformed request")
         except ControlError as exc:
             error = exc
+        self._abort(context, error)
+
+    def _abort(self, context, error: ControlError) -> None:
         details = wire.encode_status_details(STATUS_CODES[error.code], error.message, error.reason)
         context.set_trailing_metadata((("grpc-status-details-bin", details),))
         context.abort(self.status_code(error.code), error.message)
@@ -805,6 +982,9 @@ def serve(service: StreamControlService, bind: str, *, grpc_module: object | Non
     handlers = {
         name: grpc.unary_unary_rpc_method_handler(method) for name, method in service.method_handlers().items()
     }
+    handlers.update(
+        (name, grpc.unary_stream_rpc_method_handler(method)) for name, method in service.stream_handlers().items()
+    )
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=max_workers))
     server.add_generic_rpc_handlers((grpc.method_handlers_generic_handler(wire.SERVICE, handlers),))
     if not server.add_insecure_port(bind):
