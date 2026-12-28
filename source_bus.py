@@ -50,6 +50,7 @@ TICK_SECONDS = 0.2
 STALL_SECONDS = 1.5       # a source that has sent nothing for this long is gone
 OPEN_SECONDS = 8.0        # a source that has no keyframe after this long is given up on
 SUSPECT_SECONDS = 3.0     # after a live source failed, the fallback runs this long before live is tried again
+REWIND_MS = 1000          # a source whose clock goes back this far is a new publisher on the same address
 FRAME_MS = 34             # the gap left between the last frame of one source and the first of the next
 
 FLV_HEADER = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00"
@@ -103,6 +104,7 @@ class Source:
         self.audio_header: bytes | None = None
         self.ready = False          # its first keyframe has been read
         self.ended = False
+        self.newest = 0             # the highest timestamp read
         self.opened = self.heard = time.monotonic()
         self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL)
@@ -126,6 +128,11 @@ class Source:
                 self.heard = time.monotonic()
                 if kind not in (AUDIO, VIDEO) or not data:
                     continue
+                # nginx keeps a player connected when its publisher is replaced, and the new publisher's clock
+                # starts over. Read on, the feed would crawl a millisecond a frame: end here, and it is reopened.
+                if self.ready and timestamp + REWIND_MS < self.newest:
+                    return
+                self.newest = max(self.newest, timestamp)
                 if is_header(kind, data):
                     if kind == VIDEO:
                         self.video_header = data
@@ -206,6 +213,10 @@ class ProgramFiles:
             return ("live", f"rtmp://127.0.0.1:1935/{application}/{self.stream_id}")
         return self.fallback()
 
+    def admission(self) -> str:
+        """Changes each time a publisher is admitted, also when it replaces another on the same application."""
+        return read_text(self.directory / "publisher.admitted")
+
     def report(self, kind: str) -> None:
         try:
             atomic_write(self.directory / "bus.mode", MODE[kind])
@@ -230,6 +241,7 @@ class Feed:
         self.resync = False       # the output was reopened: wait for a keyframe, then send the headers again
         self.suspect_until = 0.0
         self.switches = 0
+        self.admission = ""       # the admission the live source in use was opened for
 
     # -- output -----------------------------------------------------------------------------------------------
 
@@ -264,7 +276,13 @@ class Feed:
     # -- sources ----------------------------------------------------------------------------------------------
 
     def _open(self, key: tuple[str, str]) -> Source:
+        if key[0] == "live":
+            self.admission = self._admission()
         return Source(key[0], key[1], self.source_command(*key))
+
+    def _admission(self) -> str:
+        admission = getattr(self.files, "admission", None)
+        return admission() if admission else ""
 
     def _cut(self) -> None:
         """Cut to the pending source at its first keyframe: its headers, then its frames on the feed's clock."""
@@ -287,6 +305,15 @@ class Feed:
         if want[0] == "live" and now < self.suspect_until:
             want = self.files.fallback()
         current = self.current
+        if current is not None and current.kind == "live" and current.key == want \
+                and self._admission() != self.admission:
+            # Another publisher took the stream's place on the same address: open it anew, at its first keyframe.
+            log(self.stream_id, "publisher replaced")
+            current.close()
+            self.current = current = None
+            if self.pending is not None:
+                self.pending.close()
+                self.pending = None
         if current is not None and current.gone(now):
             if current.kind == "live" and current.key == want:
                 # The publisher is still admitted but its stream stopped arriving: run the fallback, then retry.

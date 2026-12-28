@@ -2,6 +2,7 @@
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -91,6 +92,74 @@ class WantedSourceTest(unittest.TestCase):
     def test_the_mode_file_uses_the_destination_states(self):
         self.files.report("live")
         self.assertEqual((self.files.directory / "bus.mode").read_text(), "relaying\n")
+
+
+class ReplacedPublisherTest(unittest.TestCase):
+    """nginx keeps a player connected when its publisher is replaced: the feed must open the source anew."""
+
+    def test_a_source_whose_clock_starts_over_ends(self):
+        tags = [
+            (source_bus.VIDEO, 0, b"\x17\x00header"), (source_bus.VIDEO, 5000, b"\x17\x01key"),
+            (source_bus.VIDEO, 5033, b"\x27\x01a"), (source_bus.VIDEO, 40, b"\x27\x01new-clock"),
+            (source_bus.VIDEO, 73, b"\x27\x01never-read"),
+        ]
+        body = source_bus.FLV_HEADER + b"".join(source_bus.flv_tag(*tag) for tag in tags)
+        source = source_bus.Source("live", "x", [sys.executable, "-c",
+                                                 f"import sys; sys.stdout.buffer.write({body!r})"])
+        self.addCleanup(source.close)
+        source.process.wait(timeout=10)
+        for _ in range(200):
+            if source.ended:
+                break
+            time.sleep(0.01)
+        self.assertTrue(source.ended)
+        read = []
+        while not source.tags.empty():
+            read.append(source.tags.get()[1])
+        self.assertEqual(read, [5000, 5033])
+
+    def test_a_new_admission_on_the_same_address_reopens_the_source(self):
+        class Files:
+            serial = "1"
+
+            def wanted(self):
+                return ("live", "rtmp://x/ingest/main")
+
+            def fallback(self):
+                return ("pattern", "rtmp://x/pattern/main")
+
+            def admission(self):
+                return self.serial
+
+            def report(self, kind):
+                pass
+
+        class Quiet:
+            def __init__(self, kind, address):
+                self.kind, self.address, self.key = kind, address, (kind, address)
+                self.closed = False
+
+            def gone(self, now):
+                return False
+
+            def close(self):
+                self.closed = True
+
+        files = Files()
+        feed = source_bus.Feed("main", files=files)
+        feed._open = lambda key: (setattr(feed, "admission", feed._admission()), Quiet(*key))[1]
+        feed._choose(0.0)
+        first = feed.pending
+        feed.current, feed.pending = first, None
+        feed._choose(1.0)
+        self.assertIs(feed.current, first)       # the same publisher: nothing is reopened
+        self.assertIsNone(feed.pending)
+        files.serial = "2"
+        feed._choose(2.0)
+        self.assertTrue(first.closed)
+        self.assertIsNone(feed.current)
+        self.assertEqual(feed.pending.key, first.key)
+        self.assertIsNot(feed.pending, first)
 
 
 if __name__ == "__main__":

@@ -609,6 +609,8 @@ def admit_publisher(name: str, application: str) -> None:
         return
     with program.lock:
         atomic_write(program.publisher_file, application)
+        # The bus feed opens the source anew for every admission: a replaced publisher's clock starts over.
+        atomic_write(program.directory / "publisher.admitted", str(time.time_ns()))
         # A condell stream has no filler, so its supervisors wait instead of filling after the publisher leaves.
         if not program.condell:
             atomic_write(program.publisher_seen_file, now())
