@@ -5,9 +5,10 @@
 # autoPromotionEnabled is false: no pre- or post-promotion analysis exists yet, so promotion
 # is manual (kubectl argo rollouts promote).
 #
-# The control token and the handover token come from ExternalSecrets (externalsecret.yaml).
+# The control token, the handover token and the metrics token come from ExternalSecrets (externalsecret.yaml).
 # Each is mounted read-only as a single file under /etc/croccante/secrets, named by
-# CONTROL_TOKEN_FILE and HANDOVER_TOKEN_FILE. Not /run/secrets (the image default): CRI-O on
+# CONTROL_TOKEN_FILE, HANDOVER_TOKEN_FILE and METRICS_TOKEN_FILE (the metrics token guards the
+# read-only metrics listener on port 9101 only). Not /run/secrets (the image default): CRI-O on
 # Helix mounts its own empty /run/secrets (Fedora's containers mounts.conf), which hides
 # anything mounted there. Until the owner stores
 # both values in Secrets Manager, the Secrets do not exist and the pods wait in ContainerCreating.
@@ -56,6 +57,8 @@ spec:
               containerPort: 8081
             - name: condell
               containerPort: 50051
+            - name: metrics
+              containerPort: 9101
           env:
             - name: AWS_REGION
               value: us-east-1
@@ -82,6 +85,9 @@ spec:
               value: aws
             - name: HANDOVER_TOKEN_FILE
               value: /etc/croccante/secrets/croccante-handover-token
+            # The isolated, read-only metrics listener on port 9101 (croccante#72-1) checks this token only.
+            - name: METRICS_TOKEN_FILE
+              value: /etc/croccante/secrets/croccante-metrics-token
             # The program monitor (livekit_monitor.py): every condell stream Croccante holds is fed, live or as the
             # test pattern, into LiveKit room program-<streamId> for the Alcántara panel, through a LiveKit RTMP
             # Ingress on Helix's LAN address. The API key pair is the Alcántara LiveKit key, read by secret id like a
@@ -121,6 +127,10 @@ spec:
               mountPath: /etc/croccante/secrets/croccante-handover-token
               subPath: token
               readOnly: true
+            - name: metrics-token
+              mountPath: /etc/croccante/secrets/croccante-metrics-token
+              subPath: token
+              readOnly: true
       volumes:
         - name: state
           ephemeral:
@@ -152,5 +162,10 @@ spec:
         - name: handover-token
           secret:
             secretName: croccante-handover-token
+            # 256 is octal 0400: readable by the container user (root) only.
+            defaultMode: 256
+        - name: metrics-token
+          secret:
+            secretName: croccante-metrics-token
             # 256 is octal 0400: readable by the container user (root) only.
             defaultMode: 256

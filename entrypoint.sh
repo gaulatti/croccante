@@ -29,7 +29,14 @@ mkdir -p "${CROCCANTE_STATE_DIR:-/var/lib/croccante/state}"
 # It receives the token through a mounted file, never a command-line argument.
 # It also answers nginx's publish-auth callbacks on loopback.
 /usr/local/bin/control-server.py &
-atomic_write "$STATE_DIR/control.pid" "$!"
+CONTROL_SERVER_PID=$!
+atomic_write "$STATE_DIR/control.pid" "$CONTROL_SERVER_PID"
+sleep 1
+if ! kill -0 "$CONTROL_SERVER_PID" 2>/dev/null; then
+    log "ERROR: control or metrics listener failed to bind"
+    wait "$CONTROL_SERVER_PID" || true
+    exit 1
+fi
 
 # The test pattern for every destination with no source, and the LiveKit program monitor (the Alcántara
 # panel's on-air feed). Both loop on their own until nginx accepts them; neither is PID 1.

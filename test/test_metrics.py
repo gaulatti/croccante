@@ -106,6 +106,7 @@ class MetricsTest(unittest.TestCase):
             "route",
             "service",
             "slot",
+            "source",
             "state",
             "version",
         }

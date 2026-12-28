@@ -29,6 +29,11 @@ spec:
       port: 50051
       targetPort: 50051
       nodePort: 31951
+    - name: metrics
+      protocol: TCP
+      port: 9101
+      targetPort: 9101
+      nodePort: 31981
 ---
 # Preview Service: internal. Argo Rollouts points its selector at the preview colour.
 # Port 8081 (control API) is exposed to the cluster only; NetworkPolicy admits no ingress to it.

@@ -83,12 +83,13 @@ inside 30000–32767 and below the ephemeral range.
 | Object | Purpose |
 |--------|---------|
 | `Rollout/croccante` | blueGreen: `activeService` `croccante-ingest`, `previewService` `croccante-preview`, `autoPromotionEnabled: false`, `scaleDownDelaySeconds: 15`. One pod per colour. `CONDELL_GRPC_BIND=0.0.0.0:50051`. |
-| `Service/croccante-ingest` | The active colour. NodePort `31935` to `1935` (RTMP) and NodePort `31951` to `50051` (condell). `externalTrafficPolicy: Local`, so the NetworkPolicy sees the client address. |
+| `Service/croccante-ingest` | The active colour. NodePort `31935` to `1935` (RTMP), `31951` to `50051` (condell), and `31981` to `9101` (metrics). `externalTrafficPolicy: Local`, so the NetworkPolicy sees the client address. |
 | `Service/croccante-preview` | ClusterIP `1935` and `8081`. The preview colour. |
-| `NetworkPolicy/croccante-relay` | Ingress: `1935` from namespace `alana` and from `192.168.0.0/16`; `50051` (condell) from `192.168.0.0/16`; no ingress to `8081`. Egress: TCP `1935` to `192.168.0.99/32` (Copacabana), DNS to `kube-system`, TCP `443` (AWS Secrets Manager and the Authorizer). |
+| `NetworkPolicy/croccante-relay` | Ingress: `1935` from namespace `alana` and from `192.168.0.0/16`; `50051` (condell) from `192.168.0.0/16`; `9101` from Helix host and Docker bridges; no ingress to `8081`. Egress: TCP `1935` to `192.168.0.99/32` (Copacabana), DNS to `kube-system`, TCP `443` (AWS Secrets Manager and the Authorizer). |
 | `ExternalSecret/croccante-aws` | `k8s/croccante/aws-credentials` into Secret `croccante-aws-credentials`, mounted at `/etc/croccante/secrets/aws`. |
 | `ExternalSecret/croccante-control-token` | `k8s/croccante/control-token` into Secret `croccante-control-token`, mounted read-only at `/etc/croccante/secrets/croccante-control-token`, named by `CONTROL_TOKEN_FILE`. Not `/run/secrets`: CRI-O on Helix mounts its own empty `/run/secrets` (Fedora's containers `mounts.conf`), which hides anything mounted there. |
 | `ExternalSecret/croccante-handover-token` | `k8s/croccante/handover-token` into Secret `croccante-handover-token`, mounted read-only at `/etc/croccante/secrets/croccante-handover-token`, named by `HANDOVER_TOKEN_FILE`. |
+| `ExternalSecret/croccante-metrics-token` | `k8s/croccante/metrics-token` into Secret `croccante-metrics-token`, mounted read-only at `/etc/croccante/secrets/croccante-metrics-token`, named by `METRICS_TOKEN_FILE`. It guards only the port 9101 listener. With no token, that listener answers 401 to everything. |
 | `PersistentVolumeClaim/croccante-fillers` | local-path, 5Gi, mounted read-only into both colours. |
 | `PersistentVolumeClaim/croccante-as-aired` | local-path, 60Gi, mounted read-write into both colours at `/var/lib/croccante/as-aired`. It is ReadWriteOnce, which binds it to one node, not to one pod; Helix is a single node, so both colours mount it during a promotion. Recordings survive a deploy (croccante#68). |
 | Ephemeral claim | `state` (1Gi) per pod. It is removed with the pod. |
@@ -640,21 +641,26 @@ private `/metrics` scrape.
 
 ## Prometheus metrics
 
-`GET /metrics` is served by the existing private listener on port 8081 and uses
-the same bearer token as the lifecycle API. There is no additional Croccante
-secret or public port. The central `gaulatti/prometheus` deployment is the only
-downstream dependency: it must share the private `broadcast-control` network,
-mount the matching token, and scrape `http://croccante:8081/metrics`.
+`GET /metrics` is available on the isolated, read-only listener at port 9101
+through active-colour NodePort 31981. It requires the dedicated
+`croccante-metrics-token`; the lifecycle token is rejected there, and the
+metrics token is rejected by the control listener on 8081, which keeps its own
+`/metrics` route for the control token inside the pod network. The 9101
+listener serves `GET /metrics` only: a request without the bearer gets 401,
+any other path gets 404, and the write verbs get 401 or 404. TCP 9101 ingress
+is limited to the Helix host (`192.168.0.99`) and Docker bridge addresses
+(`172.16.0.0/12`). Milano scrapes `http://host.docker.internal:31981/metrics`
+with its token at `/run/milano/scrape/croccante`.
 
 An authenticated diagnostic scrape from a container on that network is:
 
 ```bash
 curl --fail-with-body \
-  -H "Authorization: Bearer $(< /run/secrets/croccante-control-token)" \
-  http://croccante:8081/metrics
+  -H "Authorization: Bearer $(< /run/milano/scrape/croccante)" \
+  http://host.docker.internal:31981/metrics
 ```
 
-Do not publish port 8081 or put the token in a Prometheus label or URL. The
+Do not publish port 8081 or put the metrics token in a Prometheus label or URL. The
 collector omits program IDs, destination URLs, stream keys, credentials,
 publisher stream names, and error contents.
 
@@ -663,6 +669,8 @@ publisher stream names, and error contents.
 | `croccante_build_info` | Service and bounded image build identity. |
 | `croccante_process_*` | PID 1 CPU, resident memory, and open descriptors. |
 | `croccante_session_requested_state` | Explicit started/stopped lifecycle request. |
+| `croccante_bus_source` | The one current bus source (`relaying`, `filler`, or `pattern`) per started program; `unknown` only before that feed's first cut. Stopped programs have no sample. |
+| `croccante_bus_switches_total` | Completed bus source cuts per program. |
 | `croccante_ingest_publisher_*` | Current publisher presence and connect/disconnect totals. |
 | `croccante_relay_destinations_*` | Configured, active, stalled, and filler destination totals. |
 | `croccante_relay_slot_state` | Bounded per-slot current state; slots above 20 aggregate to `overflow`. |

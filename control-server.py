@@ -65,8 +65,11 @@ STATE_DIR = Path(os.environ.get("STATE_DIR", "/run/croccante"))
 TOKEN_FILE = Path(os.environ.get("CONTROL_TOKEN_FILE", "/run/secrets/croccante-control-token"))
 # Internal handover surface. Unset means disabled: every internal request is refused.
 HANDOVER_TOKEN_FILE = os.environ.get("HANDOVER_TOKEN_FILE", "").strip()
+METRICS_TOKEN_FILE = Path(os.environ.get("METRICS_TOKEN_FILE", "/etc/croccante/secrets/croccante-metrics-token"))
 CONTROL_BIND = os.environ.get("CONTROL_BIND", "0.0.0.0")
 CONTROL_PORT = int(os.environ.get("CONTROL_PORT", "8081"))
+METRICS_BIND = os.environ.get("METRICS_BIND", "0.0.0.0")
+METRICS_PORT = int(os.environ.get("METRICS_PORT", "9101"))
 PROGRAMS_PATH = "/v1/programs"
 PROGRAM_PREFIX = "/v1/programs/"
 # nginx-rtmp calls these over loopback only. They are not part of the bearer API.
@@ -1345,6 +1348,40 @@ class Handler(BaseHTTPRequestHandler):
         self.send_empty(403)
 
 
+class MetricsHandler(Handler):
+    """The metrics-only listener (croccante#72-1): GET /metrics behind its own bearer token, nothing else.
+
+    It inherits the control handler's response helpers and exposition but not its routes: only
+    do_GET is served, and the two verbs Handler defines (PUT, POST) are refused here. Any other
+    verb falls to BaseHTTPRequestHandler's 501. The control token is never accepted on this port.
+    """
+
+    server_version = "croccante-metrics"
+
+    def authenticated(self) -> bool:
+        expected = read_text(METRICS_TOKEN_FILE)
+        supplied = self.headers.get("Authorization", "")
+        return bool(expected) and hmac.compare_digest(supplied, f"Bearer {expected}")
+
+    def do_GET(self) -> None:  # noqa: N802
+        if not self.authenticated():
+            self.send_json(401, {"error": "unauthorized"})
+        elif urlsplit(self.path).path != "/metrics":
+            self.send_empty(404)
+        else:
+            self.send_metrics()
+
+    def refuse_write(self) -> None:
+        """Every other verb the control handler accepts: 401 without the bearer, 404 with it."""
+        if not self.authenticated():
+            self.send_json(401, {"error": "unauthorized"})
+        else:
+            self.send_empty(404)
+
+    do_PUT = refuse_write
+    do_POST = refuse_write
+
+
 def clean_leftovers() -> None:
     """Nothing survives a restart (croccante#50-1): leftover runtime directories and old session records go.
 
@@ -1369,6 +1406,13 @@ def serve_condell() -> None:
     print(f"[control] condell StreamControl listening on {CONDELL_GRPC_BIND} max_streams={ENGINE.max_streams}", flush=True)
 
 
+def serve_metrics() -> None:
+    """Start the metrics-only listener (croccante#72-1) on its own thread. A bind failure raises: the process stops at start."""
+    server = ThreadingHTTPServer((METRICS_BIND, METRICS_PORT), MetricsHandler)
+    threading.Thread(target=server.serve_forever, name="metrics-http", daemon=True).start()
+    print(f"[metrics] listening on {METRICS_BIND}:{METRICS_PORT}", flush=True)
+
+
 def main() -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     clean_leftovers()
@@ -1386,6 +1430,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, stop_runtime)
     signal.signal(signal.SIGINT, stop_runtime)
     serve_condell()
+    serve_metrics()
     server = ThreadingHTTPServer((CONTROL_BIND, CONTROL_PORT), Handler)
     print(f"[control] listening on {CONTROL_BIND}:{CONTROL_PORT} maximum_programs={REGISTRY.maximum}", flush=True)
     server.serve_forever()

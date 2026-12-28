@@ -82,6 +82,40 @@ class TimestampTest(unittest.TestCase):
         self.assertEqual(stamps, [1000, 1001, 900])
 
 
+class CutMetricsTest(unittest.TestCase):
+    def test_each_cut_records_one_counter_increment(self):
+        class Files:
+            def __init__(self):
+                self.switches = 0
+
+            def report(self, kind):
+                self.source = kind
+
+            def switched(self):
+                self.switches += 1
+
+        class ReadySource:
+            kind = "pattern"
+
+            def __init__(self):
+                self.tags = source_bus.queue.Queue()
+                self.tags.put((source_bus.VIDEO, 100, b"frame"))
+                self.video_header = self.audio_header = None
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        files = Files()
+        feed = source_bus.Feed("main", files=files)
+        feed._write = lambda _data: True
+        for _ in range(2):
+            feed.pending = ReadySource()
+            feed._cut()
+        self.assertEqual(files.switches, 2)
+        self.assertEqual(feed.switches, 2)
+
+
 class WantedSourceTest(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.TemporaryDirectory()
@@ -131,6 +165,16 @@ class WantedSourceTest(unittest.TestCase):
     def test_the_mode_file_uses_the_destination_states(self):
         self.files.report("live")
         self.assertEqual((self.files.directory / "bus.mode").read_text(), "relaying\n")
+
+    def test_each_completed_cut_increments_the_bus_counter_once(self):
+        self.files.switched()
+        self.files.switched()
+        self.assertEqual((self.files.directory / "bus.switches.total").read_text(), "2\n")
+
+    def test_a_failed_counter_write_never_stops_the_feed(self):
+        self.files.directory = self.files.directory / "missing"
+        self.files.switched()
+        self.assertFalse((self.files.directory / "bus.switches.total").exists())
 
 
 class ReplacedPublisherTest(unittest.TestCase):

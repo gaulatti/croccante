@@ -35,8 +35,11 @@ CONDELL_RUNTIME = ROOT / "condell_runtime.py"
 IMAGE_CONTROL_TOKEN_DEFAULT = "/run/secrets/croccante-control-token"
 CONTROL_TOKEN_PATH = "/etc/croccante/secrets/croccante-control-token"
 HANDOVER_TOKEN_PATH = "/etc/croccante/secrets/croccante-handover-token"
+METRICS_TOKEN_PATH = "/etc/croccante/secrets/croccante-metrics-token"
 CONDELL_PORT = 50051
 CONDELL_NODE_PORT = 31951
+METRICS_PORT = 9101
+METRICS_NODE_PORT = 31981
 INGEST_NODE_PORT = 31935
 LAN = "192.168.0.0/16"
 COPACABANA = "192.168.0.99/32"
@@ -341,7 +344,7 @@ class RolloutContractTests(unittest.TestCase):
     def test_single_container_image_and_ports(self):
         container = _container(self.rollout)
         self.assertEqual(container["image"].rsplit(":", 1)[0], IMAGE)
-        self.assertEqual([port["containerPort"] for port in container["ports"]], [1935, 8081, CONDELL_PORT])
+        self.assertEqual([port["containerPort"] for port in container["ports"]], [1935, 8081, CONDELL_PORT, METRICS_PORT])
         self.assertEqual(self.rollout["spec"]["template"]["spec"]["serviceAccountName"], "croccante")
 
     def test_environment_contract(self):
@@ -358,6 +361,7 @@ class RolloutContractTests(unittest.TestCase):
                 "CROCCANTE_ENVIRONMENT": "production",
                 "DESTINATION_SECRET_PROVIDER": "aws",
                 "HANDOVER_TOKEN_FILE": HANDOVER_TOKEN_PATH,
+                "METRICS_TOKEN_FILE": METRICS_TOKEN_PATH,
                 "CROCCANTE_MONITOR_RTMP_URL": "rtmp://192.168.0.99:1936/x",
                 "LIVEKIT_API_URL": "https://livekit.alcantara.gaulatti.com",
                 "LIVEKIT_KEY_SECRET_ID": "media/livekit/croccante",
@@ -389,7 +393,10 @@ class RolloutContractTests(unittest.TestCase):
         spec = self.rollout["spec"]["template"]["spec"]
         volumes = {volume["name"]: volume for volume in spec["volumes"]}
         mounts = {mount["name"]: mount for mount in _container(self.rollout)["volumeMounts"]}
-        self.assertEqual(set(volumes), {"state", "as-aired", "fillers", "aws-credentials", "control-token", "handover-token"})
+        self.assertEqual(
+            set(volumes),
+            {"state", "as-aired", "fillers", "aws-credentials", "control-token", "handover-token", "metrics-token"},
+        )
         self.assertEqual(
             {name: mount["mountPath"] for name, mount in mounts.items()},
             {
@@ -399,6 +406,7 @@ class RolloutContractTests(unittest.TestCase):
                 "aws-credentials": "/etc/croccante/secrets/aws",
                 "control-token": CONTROL_TOKEN_PATH,
                 "handover-token": HANDOVER_TOKEN_PATH,
+                "metrics-token": METRICS_TOKEN_PATH,
             },
         )
         self.assertIs(mounts["fillers"]["readOnly"], True)
@@ -437,13 +445,14 @@ class ServiceAndNetworkContractTests(unittest.TestCase):
         self.pvc = self.pvcs["croccante-fillers"]
         self.service_account = _one(objects, "ServiceAccount")
 
-    def test_ingest_is_nodeport_31935_rtmp_and_31951_condell(self):
+    def test_ingest_is_nodeport_31935_rtmp_31951_condell_and_31981_metrics(self):
         self.assertEqual(self.ingest["spec"]["type"], "NodePort")
         self.assertEqual(
             self.ingest["spec"]["ports"],
             [
                 {"name": "rtmp", "protocol": "TCP", "port": 1935, "targetPort": 1935, "nodePort": INGEST_NODE_PORT},
                 {"name": "condell", "protocol": "TCP", "port": CONDELL_PORT, "targetPort": CONDELL_PORT, "nodePort": CONDELL_NODE_PORT},
+                {"name": "metrics", "protocol": "TCP", "port": METRICS_PORT, "targetPort": METRICS_PORT, "nodePort": METRICS_NODE_PORT},
             ],
         )
 
@@ -472,7 +481,7 @@ class ServiceAndNetworkContractTests(unittest.TestCase):
     def test_network_policy_ingress_is_rtmp_from_alana_and_lan_and_condell_from_lan(self):
         self.assertEqual(self.policy["spec"]["policyTypes"], ["Ingress", "Egress"])
         ingress = self.policy["spec"]["ingress"]
-        self.assertEqual(len(ingress), 2)
+        self.assertEqual(len(ingress), 3)
         self.assertEqual(
             ingress[0]["from"],
             [
@@ -483,6 +492,20 @@ class ServiceAndNetworkContractTests(unittest.TestCase):
         self.assertEqual(ingress[0]["ports"], [{"protocol": "TCP", "port": 1935}])
         self.assertEqual(ingress[1]["from"], [{"ipBlock": {"cidr": LAN}}])
         self.assertEqual(ingress[1]["ports"], [{"protocol": "TCP", "port": CONDELL_PORT}])
+        self.assertEqual(ingress[2], {
+            "from": [{"ipBlock": {"cidr": "192.168.0.99/32"}}, {"ipBlock": {"cidr": "172.16.0.0/12"}}],
+            "ports": [{"protocol": "TCP", "port": METRICS_PORT}],
+        })
+
+    def test_network_policy_admits_metrics_only_from_helix_host_and_docker_bridges(self):
+        """Milano reaches NodePort 31981 from a Docker bridge; the Helix host address is 192.168.0.99."""
+        metrics_rules = [rule for rule in self.policy["spec"]["ingress"] if any(port.get("port") == METRICS_PORT for port in rule["ports"])]
+        self.assertEqual(len(metrics_rules), 1)
+        self.assertEqual(
+            metrics_rules[0]["from"],
+            [{"ipBlock": {"cidr": "192.168.0.99/32"}}, {"ipBlock": {"cidr": "172.16.0.0/12"}}],
+        )
+        self.assertEqual(metrics_rules[0]["ports"], [{"protocol": "TCP", "port": METRICS_PORT}])
 
     def test_network_policy_egress_is_copacabana_dns_and_https(self):
         egress = self.policy["spec"]["egress"]
@@ -511,12 +534,13 @@ class ServiceAndNetworkContractTests(unittest.TestCase):
                 self.assertNotEqual(port["port"], 8081)
 
     def test_external_secrets_are_aws_credentials_and_both_tokens(self):
-        self.assertEqual(sorted(self.external_secrets), ["croccante-aws", "croccante-control-token", "croccante-handover-token"])
+        self.assertEqual(sorted(self.external_secrets), ["croccante-aws", "croccante-control-token", "croccante-handover-token", "croccante-metrics-token"])
 
     def test_token_external_secrets_use_aws_sm_and_remote_key_only(self):
         expected = {
             "croccante-control-token": "k8s/croccante/control-token",
             "croccante-handover-token": "k8s/croccante/handover-token",
+            "croccante-metrics-token": "k8s/croccante/metrics-token",
         }
         for name, key in expected.items():
             spec = self.external_secrets[name]["spec"]
@@ -608,8 +632,13 @@ class TokenMountContractTests(unittest.TestCase):
         self.assertEqual(self.environment["HANDOVER_TOKEN_FILE"], HANDOVER_TOKEN_PATH)
         self.assertEqual(self.mounts["handover-token"], {"name": "handover-token", "mountPath": HANDOVER_TOKEN_PATH, "subPath": "token", "readOnly": True})
 
+    def test_metrics_token_is_mounted_where_metrics_token_file_points(self):
+        self.assertIn('os.environ.get("METRICS_TOKEN_FILE", "/etc/croccante/secrets/croccante-metrics-token")', _read(CONTROL_SERVER))
+        self.assertEqual(self.environment["METRICS_TOKEN_FILE"], METRICS_TOKEN_PATH)
+        self.assertEqual(self.mounts["metrics-token"], {"name": "metrics-token", "mountPath": METRICS_TOKEN_PATH, "subPath": "token", "readOnly": True})
+
     def test_token_volumes_are_the_external_secret_targets_and_owner_read_only(self):
-        for name in ("control-token", "handover-token"):
+        for name in ("control-token", "handover-token", "metrics-token"):
             # 256 is octal 0400.
             self.assertEqual(self.volumes[name], {"name": name, "secret": {"secretName": f"croccante-{name}", "defaultMode": 256}})
 

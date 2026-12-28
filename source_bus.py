@@ -262,6 +262,15 @@ class ProgramFiles:
         except OSError:
             pass
 
+    def switched(self) -> None:
+        """Persist one completed source cut for the metrics collector. A failed write never stops the feed."""
+        path = self.directory / "bus.switches.total"
+        value = read_text(path)
+        try:
+            atomic_write(path, str(int(value) + 1 if value.isdigit() else 1))
+        except OSError:
+            pass
+
 
 class Feed:
     """One stream's bus feed. `files` says what the feed should be on; the commands are injectable for tests."""
@@ -337,6 +346,7 @@ class Feed:
         self._emit(kind, first, data)
         self.switches += 1
         self.files.report(source.kind)
+        self.files.switched()
         log(self.stream_id, f"on {MODE[source.kind]}")
 
     def _choose(self, now: float) -> None:

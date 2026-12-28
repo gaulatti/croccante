@@ -5,6 +5,7 @@
 # Ingress:
 #   1935   RTMP from Alana in-cluster (namespace alana) and from the LAN renderers.
 #   50051  condell StreamControl from the LAN (Alcantara's host reaches NodePort 31951).
+#   9101   the read-only metrics listener (NodePort 31981) from the Helix host and the Docker bridges only: Milano scrapes it.
 #   8081 (the control API) stays closed.
 # Egress:
 #   1935 to Copacabana and 1936 to LiveKit Ingress (both 192.168.0.99/32), DNS to kube-system, and 443 for AWS Secrets Manager,
@@ -37,6 +38,14 @@ spec:
       ports:
         - protocol: TCP
           port: 50051
+    - from:
+        - ipBlock:
+            cidr: 192.168.0.99/32
+        - ipBlock:
+            cidr: 172.16.0.0/12
+      ports:
+        - protocol: TCP
+          port: 9101
   egress:
     - to:
         - ipBlock:

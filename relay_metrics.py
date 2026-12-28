@@ -17,6 +17,7 @@ BUILD_VERSION = os.environ.get("CROCCANTE_BUILD_VERSION", "development")
 DESTINATION_STATES = frozenset(
     {"idle", "waiting", "relaying", "filler", "backoff", "unknown"}
 )
+BUS_SOURCES = frozenset({"relaying", "filler", "pattern"})
 CONTROL_METHODS = frozenset({"GET", "POST", "PUT"})
 CONTROL_ROUTES = frozenset(
     {
@@ -191,6 +192,8 @@ def _program_reading(directory: Path) -> dict[str, object]:
         "connects": _read_nonnegative_int(metrics / "hooks" / "publisher-connect.total"),
         "disconnects": _read_nonnegative_int(metrics / "hooks" / "publisher-disconnect.total"),
         "configured": count,
+        "busSource": _bounded(_read_text(directory / "bus.mode", "unknown"), BUS_SOURCES),
+        "busSwitches": _read_nonnegative_int(directory / "bus.switches.total"),
         "slots": slots,
     }
 
@@ -223,6 +226,14 @@ def collect(programs: Sequence[tuple[str, Path]] | None = None) -> str:
     )
     for program_id, reading in readings:
         lines.append(_sample("croccante_session_requested_state", 1, program=program_id, state=str(reading["requested"])))
+
+    _metric(lines, "croccante_bus_source", "Source the bus feed of each started program is on.", "gauge")
+    for program_id, reading in readings:
+        if reading["requested"] == "started":  # bus.mode outlives a stop: a stopped program has no current source
+            lines.append(_sample("croccante_bus_source", 1, program=program_id, source=str(reading["busSource"])))
+    _metric(lines, "croccante_bus_switches_total", "Completed source cuts on each program's bus feed.", "counter")
+    for program_id, reading in readings:
+        lines.append(_sample("croccante_bus_switches_total", int(reading["busSwitches"]), program=program_id))
 
     _metric(
         lines,

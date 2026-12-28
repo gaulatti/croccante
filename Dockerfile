@@ -54,6 +54,7 @@ RUN chmod +x /entrypoint.sh /usr/local/bin/relay-*.sh /usr/local/bin/pattern_gen
 
 EXPOSE 1935
 EXPOSE 8081
+EXPOSE 9101
 
 # Checks relay supervisor liveness, not just the listener. See healthcheck.sh.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
