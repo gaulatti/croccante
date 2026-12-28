@@ -93,6 +93,41 @@ def is_keyframe(kind: int, data: bytes) -> bool:
     return kind == VIDEO and len(data) > 1 and data[0] >> 4 == 1 and not is_header(kind, data)
 
 
+def parameter_sets(header: bytes) -> bytes:
+    """The SPS and PPS of an AVC sequence header, each as the length-prefixed unit a frame carries.
+
+    Empty when the header cannot be read: the keyframe then goes out as it came.
+    """
+    try:
+        record = header[5:]
+        size = (record[4] & 3) + 1
+        units, at = b"", 6
+        for count in (record[5] & 31, None):
+            if count is None:
+                count, at = record[at], at + 1
+            for _ in range(count):
+                length = int.from_bytes(record[at:at + 2], "big")
+                unit = record[at + 2:at + 2 + length]
+                if not length or len(unit) < length:
+                    return b""
+                units += length.to_bytes(size, "big") + unit
+                at += 2 + length
+        return units
+    except (IndexError, OverflowError):
+        return b""
+
+
+def with_parameter_sets(data: bytes, sets: bytes) -> bytes:
+    """A keyframe that carries its own SPS and PPS, ahead of its picture.
+
+    A cut to another source changes the feed's codec configuration. The new sequence header is sent, but not
+    every reader follows one in the middle of a stream: Copacabana's packager (ffmpeg 5.1) kept the first
+    source's and wrote 40 s of video no player could decode when fifthbell fell to its standby card (2026-12-27).
+    In the keyframe itself the configuration cannot be missed.
+    """
+    return data[:5] + sets + data[5:] if sets and len(data) > 5 and data[1] == 1 else data
+
+
 class Source:
     """One source being read: a child ffmpeg writing FLV to a pipe, and the tags from its first keyframe on."""
 
@@ -102,6 +137,7 @@ class Source:
         self.tags: queue.Queue[tuple[int, int, bytes]] = queue.Queue()
         self.video_header: bytes | None = None
         self.audio_header: bytes | None = None
+        self.sets = b""             # the video header's SPS and PPS, put in every keyframe
         self.ready = False          # its first keyframe has been read
         self.ended = False
         self.newest = 0             # the highest timestamp read
@@ -136,6 +172,7 @@ class Source:
                 if is_header(kind, data):
                     if kind == VIDEO:
                         self.video_header = data
+                        self.sets = parameter_sets(data)
                     else:
                         self.audio_header = data
                     if not self.ready:
@@ -144,6 +181,8 @@ class Source:
                     if not (is_keyframe(kind, data) and self.video_header):
                         continue
                     self.ready = True
+                if is_keyframe(kind, data):
+                    data = with_parameter_sets(data, self.sets)
                 self.tags.put((kind, timestamp, data))
         except (OSError, ValueError):
             pass

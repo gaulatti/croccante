@@ -30,6 +30,45 @@ class TagTest(unittest.TestCase):
         self.assertFalse(source_bus.is_keyframe(source_bus.AUDIO, b"\xaf\x01rest"))
 
 
+class ParameterSetsTest(unittest.TestCase):
+    # AVCDecoderConfigurationRecord: 4-byte unit lengths, one SPS ("SPS!") and one PPS ("PP").
+    HEADER = b"\x17\x00\x00\x00\x00" + b"\x01\x64\x00\x28\xff" + b"\xe1\x00\x04SPS!" + b"\x01\x00\x02PP"
+
+    def test_a_keyframe_carries_the_headers_sps_and_pps_ahead_of_its_picture(self):
+        sets = source_bus.parameter_sets(self.HEADER)
+        self.assertEqual(sets, b"\x00\x00\x00\x04SPS!" + b"\x00\x00\x00\x02PP")
+        frame = b"\x17\x01\x00\x00\x00" + b"\x00\x00\x00\x03IDR"
+        self.assertEqual(source_bus.with_parameter_sets(frame, sets), frame[:5] + sets + frame[5:])
+
+    def test_a_header_that_cannot_be_read_leaves_the_keyframe_as_it_came(self):
+        frame = b"\x17\x01\x00\x00\x00" + b"\x00\x00\x00\x03IDR"
+        for broken in (b"\x17\x00", self.HEADER[:14], self.HEADER[:-1]):
+            self.assertEqual(source_bus.parameter_sets(broken), b"")
+        self.assertEqual(source_bus.with_parameter_sets(frame, b""), frame)
+
+    def test_a_source_puts_them_in_every_keyframe_and_in_nothing_else(self):
+        import io
+
+        def tag(kind, stamp, data):
+            return source_bus.flv_tag(kind, stamp, data)
+
+        key, delta = b"\x17\x01\x00\x00\x00KEY", b"\x27\x01\x00\x00\x00DELTA"
+        stream = io.BytesIO(source_bus.FLV_HEADER + tag(9, 0, self.HEADER) + tag(9, 0, key) + tag(9, 33, delta)
+                            + tag(8, 40, b"\xaf\x01aac") + tag(9, 66, key))
+
+        class Process:
+            stdout = stream
+
+        source = source_bus.Source.__new__(source_bus.Source)
+        source.tags, source.process = source_bus.queue.Queue(), Process()
+        source.video_header = source.audio_header = None
+        source.sets, source.ready, source.ended, source.newest = b"", False, False, 0
+        source._read()
+        sets = source_bus.parameter_sets(self.HEADER)
+        read = [source.tags.get_nowait()[2] for _ in range(source.tags.qsize())]
+        self.assertEqual(read, [key[:5] + sets + b"KEY", delta, b"\xaf\x01aac", key[:5] + sets + b"KEY"])
+
+
 class TimestampTest(unittest.TestCase):
     def test_a_track_never_repeats_or_goes_back_across_a_cut(self):
         written = []
